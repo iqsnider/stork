@@ -11,6 +11,7 @@ from viser.transforms import SO3
 from .excavation_scene import ExcavationScene
 from .hover_simulation import HoverSimulation
 from .mission import MissionEndpoints, TerrainSurface
+from .nonlinear_model import payload_state
 
 
 def circle_segments(radius: float, plane: tuple[int, int]) -> np.ndarray:
@@ -74,6 +75,15 @@ class ViserHoverViewer:
         self.target = scene.add_line_segments(
             "/target", circle_segments(1.5, (0, 1)), (80, 230, 120), thickness=0.05,
         )
+        self.payload_target = scene.add_line_segments(
+            "/payload_goal", circle_segments(0.6, (0, 1)), (245, 105, 190), thickness=0.06, visible=False,
+        )
+        scene.add_label("/payload_goal/label", "Active payload goal · fixed height", position=(0, 0, 0.5))
+        self.payload_prediction = scene.add_line_segments(
+            "/payload_prediction", np.zeros((1, 2, 3)), (180, 145, 250),
+            thickness=2, thickness_units="screen", visible=False,
+        )
+        self.rendered_prediction = None
         self.range_sphere = scene.add_line_segments(
             "/lidar_range", np.concatenate([circle_segments(1, plane) for plane in ((0, 1), (0, 2), (1, 2))]),
             (200, 155, 70), thickness=1, thickness_units="screen", scale=self.lidar.radius,
@@ -214,6 +224,21 @@ class ViserHoverViewer:
             "Scans accumulate at **10 Hz** in simulation time. Range only; walls do not block scans."
         )
         self.build_mission_controls()
+        with gui.add_folder("Payload transfer (MPC)"):
+            self.payload_speed_input = gui.add_number(
+                "Desired payload speed [m/s]", getattr(self.simulation.outer_loop, "cruise_speed", 1.0),
+                min=0.05, step=0.1, disabled=not self.simulation.supports_payload_goals,
+            )
+            execute = gui.add_button("Execute / retarget payload XY", disabled=not self.simulation.supports_payload_goals)
+            hold_payload = gui.add_button("Brake / hold payload here", disabled=not self.simulation.supports_payload_goals)
+            gui.add_markdown(
+                "**Execute** uses Destination XY and captures the payload's current height. "
+                "Edit XY, then execute again to retarget from the moving state. "
+                "**Brake / hold** commands the current payload XY; stopping takes time. "
+                "The pink payload ring is the active goal; the purple line is the predicted payload motion. "
+                "No obstacle avoidance or terrain following. Start with `--controller mpc` to enable."
+            )
+            self.payload_status = gui.add_markdown("")
         self.pause_button = gui.add_button("Pause")
         nudge = gui.add_button("Nudge drone")
         self.target_input = gui.add_vector3("Manual hover target [m]", tuple(self.simulation.target), step=0.5)
@@ -224,6 +249,14 @@ class ViserHoverViewer:
         overview = gui.add_button("View whole site")
         self.status = gui.add_markdown("")
         gui.add_markdown("Positions are simulated truth in local metres. Hover control has no obstacle avoidance.")
+
+        @execute.on_click
+        def execute_clicked(event: viser.GuiEvent) -> None:
+            self.actions.put(("payload_execute", None))
+
+        @hold_payload.on_click
+        def hold_clicked(event: viser.GuiEvent) -> None:
+            self.actions.put(("payload_hold", None))
 
         @self.pause_button.on_click
         def pause_clicked(event: viser.GuiEvent) -> None:
@@ -317,10 +350,22 @@ class ViserHoverViewer:
                 self.mission_message.content = f"Selected {endpoint}. **Spawn at start** applies the start and height."
             elif action == "nudge":
                 self.simulation.nudge()
+            elif action in ("payload_execute", "payload_hold"):
+                xy = (self.goal_xy_input.value if action == "payload_execute"
+                      else self.simulation.payload_position[:2])
+                try:
+                    self.simulation.set_payload_goal(xy, cruise_speed=self.payload_speed_input.value)
+                except ValueError as error:
+                    self.mission_message.content = str(error)
+                    continue
+                self.mission_message.content = (
+                    f"Payload goal commanded at fixed Z = {self.simulation.payload_goal[2]:.2f} m. "
+                    "Continuing from the current state; no avoidance."
+                )
             elif action == "target":
                 target = np.asarray(value, dtype=float)
                 if np.isfinite(target).all():
-                    self.simulation.target[:] = target
+                    self.simulation.set_hover_target(target)
             elif action == "radius":
                 self.lidar.radius = float(value)
         return clock_reset
@@ -333,6 +378,17 @@ class ViserHoverViewer:
             self.payload.position = simulation.payload_position
             self.tether.points = np.array([[simulation.state[:3], simulation.payload_position]])
             self.target.position = simulation.target
+            goal = simulation.payload_goal
+            self.target.visible = goal is None
+            self.payload_target.visible = goal is not None
+            if goal is not None:
+                self.payload_target.position = goal
+            solution = getattr(simulation.outer_loop, "last_solution", None)
+            self.payload_prediction.visible = goal is not None and solution is not None
+            if goal is not None and solution is not None and solution is not self.rendered_prediction:
+                prediction = payload_state(solution.states)[0]
+                self.payload_prediction.points = np.stack((prediction[:-1], prediction[1:]), axis=1)
+                self.rendered_prediction = solution
             self.range_sphere.position = simulation.state[:3]
             self.range_sphere.scale = self.lidar.radius
             # Point buffers change only when knowledge changes, never at the physics rate.
@@ -341,13 +397,29 @@ class ViserHoverViewer:
                 self.unseen.points = self.environment.points[~self.lidar.known_mask].astype(np.float32)
                 self.rendered_revision = self.lidar.revision
             position = simulation.state[:3]
+            payload = simulation.payload_position
+            velocity = simulation.payload_velocity
+            if goal is None:
+                self.payload_status.content = "**Hover mode.** Set Destination XY, then execute to move the payload."
+            else:
+                error = simulation.payload_goal_error
+                solve_status = f"Last solve: {solution.solve_time:.3f} s" if solution is not None else "Waiting for first solve."
+                self.payload_status.content = (
+                    f"**{'Arrived and settled' if simulation.payload_settled else 'Transferring / settling'}**  \n"
+                    f"**Payload goal XYZ [m]:** {goal[0]:.2f}, {goal[1]:.2f}, {goal[2]:.2f}  \n"
+                    f"**Payload XY error:** {np.linalg.norm(error[:2]):.3f} m · **height error:** {error[2]:+.3f} m  \n"
+                    f"**Desired XY cruise:** {simulation.outer_loop.cruise_speed:.2f} m/s  \n"
+                    f"{solve_status}"
+                )
             self.status.content = (
                 f"**Time:** {simulation.time:.1f} s · {'paused' if self.paused else 'running'}  \n"
                 f"**Known:** {len(simulation.known_points):,} / {len(self.environment.points):,}  \n"
                 f"**In latest scan:** {self.lidar.in_range_count:,}  \n"
                 f"**Scans:** {self.lidar.scan_count:,} · last at {self.lidar.last_scan_time:.1f} s  \n"
                 f"**Drone XYZ [m]:** {position[0]:.2f}, {position[1]:.2f}, {position[2]:.2f}  \n"
-                f"**Target error:** {simulation.position_error:.3f} m"
+                f"**Payload XYZ [m]:** {payload[0]:.2f}, {payload[1]:.2f}, {payload[2]:.2f}  \n"
+                f"**Payload XY speed:** {np.linalg.norm(velocity[:2]):.3f} m/s · **vertical:** {velocity[2]:+.3f} m/s  \n"
+                f"**Swing angles [deg]:** {np.degrees(simulation.state[12]):+.2f}, {np.degrees(simulation.state[13]):+.2f}"
             )
 
     def run(self, duration: float | None) -> None:

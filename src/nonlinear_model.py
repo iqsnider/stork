@@ -1,5 +1,4 @@
 from . import config
-from . import transformations as tf
 
 import math
 import numpy as np
@@ -9,6 +8,17 @@ def nonlinear_ode(x, u) -> np.ndarray:
     """
     16 state nonlinear drone with taut tether-suspended payload system
     """
+    return np.array(_derivatives(x, u, math.sin, math.cos))
+
+
+def symbolic_ode(x, u):
+    """CasADi expression using the same equations as the numerical plant."""
+    import casadi as ca
+
+    return ca.vertcat(*_derivatives(x, u, ca.sin, ca.cos))
+
+
+def _derivatives(x, u, sin, cos):
     mD = config.MASS_DRONE
     mP = config.MASS_PAYLOAD
     g = config.GRAVITY
@@ -22,34 +32,31 @@ def nonlinear_ode(x, u) -> np.ndarray:
     alx, aly = x[12], x[13]
     alx_d, aly_d = x[14], x[15]
 
-    C_Sigma, n1, n2, n3 = u
+    C_Sigma, n1, n2, n3 = (u[i] for i in range(4))
 
-    sp, cp = math.sin(phi), math.cos(phi)
-    st, ct = math.sin(theta), math.cos(theta)
-    sy, cy = math.sin(psi), math.cos(psi)
+    sp, cp = sin(phi), cos(phi)
+    st, ct = sin(theta), cos(theta)
+    sy, cy = sin(psi), cos(psi)
 
-    sax, cax = math.sin(alx), math.cos(alx)
-    say, cay = math.sin(aly), math.cos(aly)
+    sax, cax = sin(alx), cos(alx)
+    say, cay = sin(aly), cos(aly)
 
-    T_EB = tf.T_IB(phi, theta, psi)
-
-    F_thrust_I = T_EB @ np.array([0, 0, C_Sigma])
-    Ftx, Fty, Ftz = F_thrust_I
+    Ftx = C_Sigma * (cy*st*cp + sy*sp)
+    Fty = C_Sigma * (sy*st*cp - cy*sp)
+    Ftz = C_Sigma * ct*cp
 
     # unit vector for the direction of the payload relative to the inertial vertical
-    qI = np.array([sax*cay,
-                   say,
-                   -cax*cay])
+    qI = [sax*cay, say, -cax*cay]
 
     T = -(mP * (Ftz*cax*cay - Fty*say - Ftx*cay*sax
                 + L*aly_d**2*mD + L*alx_d**2*mD*cay**2)) / (mD + mP)
     # tension along the cable, drone toward load
-    F_cable_I = T*qI
+    F_cable_I = [T*component for component in qI]
 
     # translational acceleration inertial frame
-    ddx = C_Sigma/mD * (cy*st*cp + sy*sp) - F_cable_I[0]/mD
-    ddy = C_Sigma/mD * (sy*st*cp - cy*sp) - F_cable_I[1]/mD
-    ddz = C_Sigma/mD * (ct*cp) - g - F_cable_I[2]/mD
+    ddx = Ftx/mD - F_cable_I[0]/mD
+    ddy = Fty/mD - F_cable_I[1]/mD
+    ddz = Ftz/mD - g - F_cable_I[2]/mD
 
     # euler rates
     tt = st / ct
@@ -68,22 +75,12 @@ def nonlinear_ode(x, u) -> np.ndarray:
     alpha_y_ddot = (-(cay*Fty + say*(cax*Ftz - sax*Ftx)) / (mD*L)
                     - say*cay*alx_d**2)
     # output xdot
-    return np.array([x[3], x[4], x[5],
-                     ddx, ddy, ddz,
-
-                     phi_dot,
-                     theta_dot,
-                     psi_dot,
-
-                     p_dot,
-                     q_dot,
-                     r_dot,
-
-                     alx_d,
-                     aly_d,
-
-                     alpha_x_ddot,
-                     alpha_y_ddot])
+    return [x[3], x[4], x[5],
+            ddx, ddy, ddz,
+            phi_dot, theta_dot, psi_dot,
+            p_dot, q_dot, r_dot,
+            alx_d, aly_d,
+            alpha_x_ddot, alpha_y_ddot]
 
 
 def payload_state(X) -> tuple[np.ndarray, np.ndarray]:
