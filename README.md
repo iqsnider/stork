@@ -26,3 +26,11 @@ I added the point cloud data to a hugging face repository since it's too large t
 ```
 uv run download_data.py
 ```
+
+## Viewing the point clouds
+
+After downloading the data, run the viewer and open http://localhost:8080 in your browser:
+
+```
+uv run view_point_clouds.py
+```
