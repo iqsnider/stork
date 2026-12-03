@@ -2,28 +2,29 @@ import unittest
 
 import numpy as np
 
-from simulation import MAX_PAYLOAD_SPEED, START_STATE, Simulation, WAYPOINTS
+import params
+from simulation import run
+from src.config import TETHER_LEN
 from src.mpc_constraints import MaxAcceleration, MaxPayloadVelocity
 from src.mpc_controller import MPCSettings, MPCSolveError, NonlinearMPC
 from src.nonlinear_model import payload_state
-from src.simulation_log import STATE_COLUMNS
 
 
-END_STATE = START_STATE.copy()
-END_STATE[:3] += WAYPOINTS[-1] - WAYPOINTS[0]
+START_STATE = np.r_[params.A, params.PAYLOAD_HEIGHT + TETHER_LEN, np.zeros(13)]
+END_STATE = np.r_[params.B, params.PAYLOAD_HEIGHT + TETHER_LEN, np.zeros(13)]
 
 
 class SimpleMPCTests(unittest.TestCase):
     def test_direct_transfer_settles_and_respects_speed_at_every_physics_step(self) -> None:
-        simulation = Simulation().run()
-        times = np.array([row["time_s"] for row in simulation.rows])
-        states = np.array([[row[name] for name in STATE_COLUMNS] for row in simulation.rows])
+        result = run()
+        times, states = result["t"], result["x"]
         positions, velocities = payload_state(states)
         goal = payload_state(END_STATE[None, :])[0][0]
         np.testing.assert_array_equal(states[0], START_STATE)
         self.assertAlmostEqual(times[-1], 20.0)
         self.assertTrue(np.isfinite(states).all())
-        self.assertLessEqual(np.linalg.norm(velocities, axis=1).max(), MAX_PAYLOAD_SPEED + 1e-6)
+        self.assertLessEqual(np.linalg.norm(velocities, axis=1).max(), params.MAX_PAYLOAD_SPEED + 1e-6)
+        self.assertTrue(np.all(np.abs(result["u"]) <= np.array(params.MAX_ACCELERATION) + 1e-6))
         self.assertGreater(np.linalg.norm(velocities, axis=1).max(), 0.9)
         self.assertLess(np.linalg.norm(positions[-1] - goal), 0.05)
         self.assertLess(np.linalg.norm(velocities[-1]), 0.05)

@@ -3,12 +3,11 @@ MPC simulation study for multicopter with tether-suspended load. Acronym TBD.
 
 ## Simulation, CSV logs, plots, and replay
 
-Configure the experiment at the top of `simulation.py`: payload `WAYPOINTS`,
-full `START_STATE`, `CONTROLLER`, duration, physics/control periods, MPC horizon,
-speed/acceleration limits, waypoint tolerances, and `OUTPUT_CSV`.
-The defaults move the payload from **(0, 0, 3) m to (5, 0, 3) m**, starting at
-rest with a vertical 9.6 m tether, using MPC with a **1 m/s hard payload-speed bound**.
-No excavation data is needed for this workflow.
+Edit `params.py` to configure payload start/destination XY (`A`, `B`), fixed
+world `PAYLOAD_HEIGHT`, controller, duration, simulation/control periods, MPC
+horizon, speed/acceleration limits, and output CSV. Defaults move the payload
+from **(0, 0, 3) m to (5, 0, 3) m**, starting at rest with a vertical 9.6 m tether.
+The MPC has a **1 m/s hard payload-speed bound**. No point cloud is required.
 
 ```bash
 uv run python simulation.py
@@ -17,8 +16,8 @@ uv run python visualize.py
 ```
 
 - **`simulation.py`** runs as fast as the controller allows and saves
-  `logs/simout.csv` when the full run completes. It includes the initial state
-  and every 5 ms physics sample through the final state. The default run is 20 s.
+  `logs/simout.csv` when complete. It includes the initial state and every 5 ms
+  physics sample through the final state: 4,001 samples for the default 20 s.
 - **`plot_simout.py`** reads that CSV, saves `logs/simout.png`, and opens the figure.
   Use `--no-show` on a headless machine. Panels show payload position and speed,
   drone position/velocity/attitude, tether angles/rates, and acceleration commands.
@@ -26,7 +25,7 @@ uv run python visualize.py
   `http://127.0.0.1:8080`. Press **Play** to replay recorded simulation truth at
   real-time speed. Pause, restart, seek, change playback speed, or hide the
   recorded trajectory. The final frame remains visible. Stop the server with
-  Ctrl+C. Replay uses recorded timestamps and performs no new controller solves.
+  Ctrl+C. Replay uses recorded timestamps and performs no controller solves.
 
 Select a different controller or output file without editing the configuration:
 
@@ -36,43 +35,82 @@ uv run python plot_simout.py logs/pd.csv --no-show
 uv run python visualize.py logs/pd.csv --port 8081
 ```
 
-The PD option is an unconstrained baseline: it clips acceleration commands but
-**does not enforce the payload-speed bound**. This distinction is recorded in
-CSV and shown in the speed plot. The MPC uses direct fixed-goal payload tracking,
-a 30 × 0.1 s horizon, the payload costs described below, and zero command-change
-penalty. There is no moving cruise reference. `MaxPayloadVelocity` checks the
-3D speed including swing at every 5 ms prediction sample, including the initial
-state. Acceleration-command and coordinate-singularity limits also apply.
-Height and arrival are tracking objectives; there is no hard terminal equality
-or obstacle avoidance in this experiment.
+The PD option clips acceleration commands but **does not enforce the payload
+speed bound**. CSV metadata and the speed plot record this distinction.
 
-`WAYPOINTS[0]` defines the default starting hover. Each later XYZ is a stationary
-payload goal, with the drone a tether length above it. The runner advances to
-the next goal at a control update after payload position, drone/payload speeds,
-and swing angles/rates meet the configured tolerances. It holds the final goal
-until the duration expires. For a moving initial condition, edit `START_STATE`.
+### Callable runner and fixed-goal controller
 
-To add a controller, implement `period`, `reset()`, and
-`compute_acceleration(state, goal_state)`, then add it to `make_controller()`.
-Both states use the full 16-state plant convention; the returned 3-vector is
-world-frame acceleration excluding gravity. `Simulation(controller=...)` also
-accepts an instance directly. Physics, waypoint selection, and logging stay in
-`Simulation`; plotting and replay depend only on the CSV schema.
+`run()` constructs the fixed goal and controller internally, holds the goal
+throughout the run, and returns a dictionary of NumPy arrays without writing
+files. Optional arguments select the controller, duration, or a full initial
+state. The simulation runs through the first physics sample at or after the
+requested duration.
 
-The schema lives in `src/simulation_log.py`. Headers include units. It records
-all 16 plant states, derived payload position/velocity, active goal and waypoint,
-acceleration commands, thrust/torques, controller update flags and wall-clock
-compute times, and the configured speed limit and whether it is enforced.
-Positions, velocities, and angles are **simulation truth**, not estimates.
-Inputs on a row at time `t` were applied over the preceding physics interval;
-the initial row has zero input fields because no command has been applied yet.
-Controller compute time is zero on rows without an update. Plots use these
-same timestamps, with solid truth traces and dashed reference/limit traces.
+```python
+from simulation import run
+from src.simulation_log import save_result
+
+result = run()  # Reads params.py; controller="pd" selects the baseline.
+print(result["t"][-1], result["payload"][-1])
+save_result(result, "logs/my_run.csv")
+```
+
+Every array has one row per physics sample, including time zero:
+
+| Key | Shape | Meaning |
+| --- | --- | --- |
+| `t` | `(M,)` | Simulation time [s] |
+| `x` | `(M, 16)` | Full drone/tether state |
+| `u` | `(M, 3)` | World XYZ acceleration command [m/s²], excluding gravity |
+| `actuation` | `(M, 4)` | Thrust [N] and body torques [Nm] |
+| `payload` | `(M, 6)` | Payload XYZ [m] and velocity [m/s] |
+| `goal` | `(M, 3)` | Fixed payload goal XYZ [m] |
+| `solve`, `updated` | `(M,)` | Controller compute time [s] and update flag |
+| `controller`, `speed_limit`, `speed_limit_enforced` | `(M,)` | Controller name, configured speed limit [m/s], and enforcement flag |
+
+For an external control loop, use the smaller fixed-goal interface:
+
+```python
+import numpy as np
+from src.mpc import MPC
+
+x_B = np.zeros(16)
+x_B[:3] = [5, 0, 12.6]  # Drone state for a stationary payload at [5, 0, 3].
+controller = MPC(x_B)
+a_cmd = controller.solve(measured_state)  # Full 16-state estimate -> acceleration (3,).
+```
+
+Construct the controller once and call `solve(x)` every `params.DT_MPC` seconds.
+`controller.engine` exposes the existing nonlinear solver and its last prediction.
+The adapter uses `PayloadStateMPC`, the original 16-state taut-tether plant,
+0.1 s outer updates, 0.005 s integration, and 30 horizon intervals. It retains
+the payload costs in `payload_mpc_settings()` and zero command-change penalty.
+`MaxPayloadVelocity` checks 3D speed including swing at every integration sample,
+including the initial state. Acceleration-component and coordinate-singularity
+bounds also apply. Failed solves raise `MPCSolveError`.
+
+The standalone runner accepts no point cloud, `use_h_ref`, distance, or normal
+arguments: it has no terrain following or avoidance. `PAYLOAD_HEIGHT` is a world
+Z coordinate, not AGL. Both endpoint goals are stationary with zero attitude,
+velocity, and swing; the drone goal is one tether length above the payload.
+`run(start_state=x)` preserves the supplied moving/swinging state while B stays
+at its configured height. Height and arrival remain soft tracking objectives.
+For interactive XY retargeting at captured payload height, the earlier
+`PayloadWaypointMPC` / `HoverSimulation` workflow below is unchanged.
+
+The CSV schema in `src/simulation_log.py` is unchanged, so existing plots and
+replays remain usable. It records all state, payload, goal, input, timing, and
+speed-limit fields above; the legacy `waypoint_index` is 1 for fixed B. State
+fields are simulation truth, not estimates. Inputs on a row at time `t` were
+applied over the preceding physics interval; the initial row has zero inputs.
+Controller compute time is zero on rows without an update. Plots use recorded
+timestamps and limits, with solid truth traces and dashed reference/limit traces.
 Re-running with the same output path replaces that CSV; choose `--output` to
 keep separate runs. Generated `logs/` files are ignored by Git.
 
-`simple_mpc.py` now forwards to `simulation.py` for compatibility. The original
-excavation simulation and viewer remain available through `main.py` below.
+`simple_mpc.py` forwards to `simulation.py` for command-line compatibility.
+The former `Simulation` class and controller factory have been replaced by
+`run()` and `MPC(x_B).solve(x)`; Python callers should use those interfaces.
 
 ## Note to friends
 

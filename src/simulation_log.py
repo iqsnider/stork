@@ -52,6 +52,15 @@ def write_log(path, rows) -> Path:
     return path
 
 
+def save_result(result, path=DEFAULT_LOG) -> Path:
+    """Save run() arrays using the existing CSV schema; fixed B is waypoint 1."""
+    rows = (make_row(t, result["x"][i], result["goal"][i], result["u"][i],
+                     result["actuation"][i], 1, result["updated"][i], result["solve"][i],
+                     result["speed_limit"][i], result["speed_limit_enforced"][i],
+                     result["controller"][i]) for i, t in enumerate(result["t"]))
+    return write_log(path, rows)
+
+
 def read_log(path):
     """Load named columns and reject malformed/non-monotonic simulation logs."""
     data = np.atleast_1d(np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8"))

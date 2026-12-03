@@ -5,11 +5,10 @@
 Stork is a Python simulation study of a multicopter with a tether-suspended
 payload. Use the Python/`uv` workflow below for this repository.
 
-- Prefer small, explicit implementations. The user asked for a naive
-  start-to-goal experiment with a payload-speed constraint and swappable controllers.
-- Keep experiment configuration at the top of `simulation.py` for now.
-- Preserve unrelated user changes. The working tree already contained substantial
-  uncommitted MPC and excavation-viewer work; do not reset or overwrite it.
+- Prefer small, explicit implementations. The standalone A-to-B experiment uses
+  params, a fixed-goal controller, and a callable runner returning NumPy arrays.
+- Keep standalone experiment configuration in `params.py`.
+- Preserve unrelated user changes; do not reset or overwrite them.
 - Use `uv` for dependencies and execution. Keep `pyproject.toml` and `uv.lock`
   consistent when adding dependencies.
 - Keep physics/control, CSV logging, plotting, and replay separate.
@@ -23,7 +22,7 @@ payload. Use the Python/`uv` workflow below for this repository.
 2. A simpler fixed-goal payload experiment, with a hard bound on payload speed
    including motion caused by tether swing. It does not generate a moving cruise
    reference.
-3. A standalone runner with swappable controllers, completed-run CSV logging,
+3. A standalone callable runner with MPC/PD selection, completed-run CSV logging,
    a separate Matplotlib plotter, and a separate Viser CSV replay app.
 
 The standalone workflow is the current entry point. The earlier excavation
@@ -60,10 +59,12 @@ MPC solves are synchronous and are not guaranteed to meet a wall-clock deadline.
 
 | File | Responsibility |
 | --- | --- |
-| `simulation.py` | Top-level settings, controller factory, plant stepping, waypoint progression, completed-run CSV save |
+| `params.py` | A/B payload XY, fixed world height, timing, horizon, controller choice, limits, CSV path |
+| `simulation.py` | `run()` constructs the goal/controller, steps the plant, and returns arrays; CLI saves CSV |
+| `src/mpc.py` | `MPC(x_B).solve(x)` fixed-goal acceleration adapter around the existing nonlinear engine |
 | `plot_simout.py` | Read CSV and plot payload/drone motion, attitude, swing, and acceleration commands |
 | `visualize.py` | Read CSV and replay drone, tether, payload, goal, and trajectory in Viser |
-| `src/simulation_log.py` | Shared CSV column names, units, row construction, writing, and reading |
+| `src/simulation_log.py` | Shared CSV schema, `save_result(result, path)`, row writing, and reading |
 | `src/mpc_controller.py` | General nonlinear MPC, objective, solver configuration, and initialization from the previous solution |
 | `src/mpc_model.py` | Symbolic prediction including inner-loop response and integration samples |
 | `src/mpc_constraints.py` | Payload/drone speed, acceleration, custom state, and optional payload-clearance constraints |
@@ -78,7 +79,7 @@ MPC solves are synchronous and are not guaranteed to meet a wall-clock deadline.
 The standalone workflow needs no point-cloud download. The older excavation
 workflow uses `data/excavation/excavation.ply`; see `README.md` for its setup.
 
-## State, control, and waypoint conventions
+## State, control, and goal conventions
 
 The full plant state has 16 entries:
 
@@ -94,44 +95,53 @@ Positions use metres, velocities m/s, angles radians, and angular rates rad/s.
 The world frame is +Z up. The tether is fixed length and assumed taut.
 Payload position/velocity are derived from drone state and tether geometry.
 
-For the standalone runner, a controller provides:
+For the standalone controller:
 
 ```python
-period: float
-reset()
-compute_acceleration(state, goal_state)  # returns shape (3,)
+from src.mpc import MPC
+controller = MPC(x_B)  # Fixed full 16-state goal.
+a_cmd = controller.solve(x)  # Current full state -> acceleration (3,).
 ```
 
-Both input states are full 16-vectors. The output is world-frame commanded
-acceleration **excluding gravity**; zero means hover. The runner holds it until
-the next controller update while the inner loop runs every physics step.
-Add controllers in `make_controller()`, or pass an instance to
-`Simulation(controller=...)`. Controller periods must be integer multiples of
-the physics step. Prediction and plant integration steps must match.
+The output is world-frame commanded acceleration **excluding gravity**; zero
+means hover. The runner holds it for `params.DT_MPC` while the inner loop runs
+every `params.DT_SIM`. These periods must have an integer ratio. Prediction and
+plant integration steps must match. The adapter's `engine` is the existing
+`PayloadStateMPC`; preserve its objective, solver, constraints, and full nonlinear
+16-state prediction. Do not substitute trunk's different controller or plant.
 
-`PayloadStateMPC` converts the full goal state to the payload-output reference
-expected by the low-level MPC solver. `StatePDController` accepts a full goal
-state too. The older `PositionHoldController` accepts a position target, and
-`PayloadWaypointMPC.compute_acceleration()` has the older hover/XY-command API;
-do not interchange these target conventions.
+`simulation.run(*, controller=None, duration=None, start_state=None)` reads
+`params.py`, constructs the full goal state at B, and returns time-major arrays.
+Defaults start at A with zero velocity/attitude/swing. Both endpoints use
+`PAYLOAD_HEIGHT` as world Z; the drone is one tether length above the payload.
+A supplied `start_state` preserves every component; the goal remains fixed at
+its configured height. There is no standalone multi-waypoint progression.
+`Simulation` and `make_controller` have been removed; do not restore generic
+controller lifecycle/factory machinery for this simple runner.
 
-`WAYPOINTS` contains payload XYZ positions. The first initializes the default
-hover; subsequent points are stationary goals with zero attitude, velocity, and
-swing. The drone goal is one tether length above the payload. Edit `START_STATE`
-for a moving or swinging initial condition. The runner advances at a control
-update after the current waypoint has settled, then holds the last goal until
-the configured duration expires.
+Results include `t`, `x`, `u` (acceleration), `actuation` (thrust/torques), `payload`
+(XYZ/velocity), `goal` (payload XYZ), `solve`, `updated`, `controller`,
+`speed_limit`, and `speed_limit_enforced`. Every value is an array with the same
+sample count, including initial/final samples. `run()` has no file side effects;
+`save_result` converts the arrays to the unchanged CSV schema.
+
+`PayloadStateMPC` converts the full goal to the payload-output reference expected
+by the low-level solver. `StatePDController` accepts a full goal too. The older
+`PositionHoldController` accepts a drone position, and `PayloadWaypointMPC` has
+the separate hover/captured-height XY interface. Preserve that earlier mode and
+its retargeting behavior in `main.py` / `HoverSimulation`.
+
+No point-cloud, `use_h_ref`, distance, or normal arguments exist in the standalone
+API. Do not add unused terrain parameters or dummy metrics to mimic trunk.
 
 ## Current standalone defaults and MPC behavior
 
-- Payload waypoints: `(0, 0, 3)` to `(5, 0, 3)` m.
+- Payload start and goal: `(0, 0, 3)` to `(5, 0, 3)` m.
 - Duration: 20 s; physics/inner-loop step: 0.005 s.
 - Outer-loop period: 0.1 s; MPC horizon: 30 intervals, or 3 s.
 - Payload speed: hard Euclidean 3D bound of 1 m/s for MPC.
 - Acceleration command limits: ±(2, 2, 3) m/s².
 - Coordinate guards: drone pitch and second tether angle within ±1.2 rad.
-- Waypoint tolerances: payload position error < 0.05 m; drone and payload speeds
-  < 0.05 m/s; swing angle/rate vector norms < 0.02 rad and 0.02 rad/s.
 
 The cost tracks a fixed payload position/velocity goal, penalizes attitude,
 angular rates, swing, and acceleration effort, and adds a terminal tracking cost.
@@ -161,8 +171,8 @@ not the drone, cable, or all integration samples.
 - The CLI saves CSV only after the full run completes, including initial and
   final samples. Default timing gives 4,001 samples for 20 s.
 - Rows include all 16 states, derived payload position/velocity, active payload
-  goal, waypoint index, acceleration commands, thrust/torques, controller update
-  flags, controller compute time, speed-limit metadata, and controller name.
+  goal, legacy waypoint index (1 for fixed B), acceleration, thrust/torques,
+  controller update flags and compute time, speed-limit metadata, and controller name.
 - State and payload fields are simulation truth, not estimates or sensor data.
 - Inputs on the row at time `t` were applied over the preceding physics interval.
   Initial input fields are zero because no command has yet been applied.
@@ -186,18 +196,9 @@ git diff --check
 ```
 
 The full transfer/MPC tests can take several minutes. `test_simulation_io.py`
-covers CSV round-tripping, command timing, controller substitution, waypoint
-advancement, malformed logs, plot labeling, and replay timing. `test_simple_mpc.py`
-retains the complete fixed-goal transfer and payload-speed checks despite its
-older filename. `test_mpc.py` checks prediction against the numerical plant,
-constraints, solver behavior, and closed-loop tracking.
-
-Last verified during the architecture refactor on 2026-12-02:
-
-- Default MPC run completed, saved 4,001 samples, reached and settled at the goal,
-  and respected the 1 m/s payload-speed bound at every physics sample.
-- All seven simulation-I/O/replay tests passed; the generated state plot was inspected.
-- Viser startup, HTTP serving, scene updates, seek, and playback logic were checked.
-  Browser rendering was not inspected because the browser access host was unavailable.
-
-These are historical results; rerun relevant checks after implementation changes.
+covers result arrays/CSV round-tripping, held-command timing, endpoint settings,
+malformed logs, plot labeling, and replay timing/camera behavior.
+`test_simple_mpc.py` retains the complete fixed-goal transfer and payload-speed
+checks despite its older filename. `test_mpc.py` checks prediction against the
+numerical plant, constraints, solver behavior, and tracking. `test_payload_mpc.py`
+covers the earlier cruise-reference transfer and moving/swinging retargeting.

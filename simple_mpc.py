@@ -1,4 +1,4 @@
-"""Compatibility entry point. Configure experiments in simulation.py."""
+"""Compatibility entry point. Configure experiments in params.py."""
 
 from simulation import main
 

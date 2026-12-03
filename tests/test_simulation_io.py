@@ -3,84 +3,93 @@ import unittest
 from pathlib import Path
 from queue import SimpleQueue
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
-from simulation import Simulation, START_STATE
+import params
+from simulation import run
+from src.config import TETHER_LEN
 from src.nonlinear_model import payload_state
-from src.simulation_log import ACCELERATION_COLUMNS, PAYLOAD_COLUMNS, STATE_COLUMNS, columns, read_log
+from src.simulation_log import (
+    ACCELERATION_COLUMNS, GOAL_COLUMNS, PAYLOAD_COLUMNS, STATE_COLUMNS,
+    columns, read_log, save_result,
+)
 
 
-class RecordingController:
-    period = .01
+START_STATE = np.r_[params.A, params.PAYLOAD_HEIGHT + TETHER_LEN, np.zeros(13)]
 
-    def reset(self):
+
+class RecordingMPC:
+    def __init__(self):
         self.calls = []
 
-    def compute_acceleration(self, state, target):
-        self.calls.append((state.copy(), target.copy()))
+    def solve(self, state):
+        self.calls.append(state.copy())
         return np.array([.1 * len(self.calls), 0, 0])
 
 
 class SimulationIOTests(unittest.TestCase):
     def test_csv_round_trip_full_state_inputs_and_update_schedule(self):
-        controller = RecordingController()
+        controller = RecordingMPC()
         initial = START_STATE.copy()
         initial[3:6] = [.1, -.05, 0]
         initial[12:16] = [.02, -.01, .005, .001]
-        sim = Simulation(controller, start_state=initial, duration=.03)
+        with (patch("simulation.MPC", return_value=controller) as constructor,
+              patch.object(params, "DT_MPC", .01)):
+            result = run(start_state=initial, duration=.03)
+        goal = constructor.call_args.args[0]
+        np.testing.assert_array_equal(goal, np.r_[params.B, params.PAYLOAD_HEIGHT + TETHER_LEN, np.zeros(13)])
+        self.assertTrue(all(isinstance(value, np.ndarray) and len(value) == 7 for value in result.values()))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.csv"
-            with self.assertRaises(ValueError):
-                sim.save(path)
-            self.assertFalse(path.exists())
-            sim.run().save(path)
+            save_result(result, path)
             data = read_log(path)
         self.assertEqual(len(controller.calls), 3)
         self.assertEqual(len(data), 7)
         np.testing.assert_allclose(data["time_s"], np.arange(7) * .005)
         states = columns(data, STATE_COLUMNS)
-        np.testing.assert_array_equal(states[0], initial)
-        np.testing.assert_array_equal(states[-1], sim.state)
+        np.testing.assert_array_equal(states[0], initial)  # run() must not mutate caller state.
+        np.testing.assert_array_equal(states, result["x"])
+        np.testing.assert_array_equal(controller.calls[0], initial)
+        np.testing.assert_array_equal(controller.calls[1], states[2])
+        np.testing.assert_allclose(columns(data, GOAL_COLUMNS), result["goal"])
         np.testing.assert_allclose(columns(data, PAYLOAD_COLUMNS), np.column_stack(payload_state(states)))
+        np.testing.assert_allclose(columns(data, PAYLOAD_COLUMNS), result["payload"])
         np.testing.assert_array_equal(data["controller_updated"], [0, 1, 0, 1, 0, 1, 0])
         np.testing.assert_allclose(columns(data, ACCELERATION_COLUMNS)[:, 0], [0, .1, .1, .2, .2, .3, .3])
-        self.assertTrue(np.all(data["controller"] == "RecordingController"))
-        self.assertFalse(np.any(data["payload_speed_limit_enforced"]))
+        self.assertTrue(np.all(data["controller"] == "mpc"))
+        self.assertTrue(np.all(data["payload_speed_limit_enforced"]))
+        self.assertTrue(np.all(data["waypoint_index"] == 1))
+        self.assertTrue(np.all(data["controller_time_s"][~result["updated"]] == 0))
 
-    def test_waypoint_advance_preserves_simulation_state(self):
-        controller = RecordingController()
-        sim = Simulation(controller, waypoints=[[0, 0, 3], [0, 0, 3], [1, 2, 4]], duration=.005)
-        sim.step()
-        self.assertEqual(sim.waypoint_index, 2)
-        self.assertAlmostEqual(sim.time, .005)
-        np.testing.assert_array_equal(controller.calls[0][0], START_STATE)
-        np.testing.assert_allclose(controller.calls[0][1][:3], [1, 2, 13.6])
-        self.assertEqual(sim.rows[-1]["waypoint_index"], 2)
+    def test_run_reads_endpoint_settings_and_keeps_fixed_height(self):
+        with (patch.object(params, "A", [1., 2.]), patch.object(params, "B", [4., 6.]),
+              patch.object(params, "PAYLOAD_HEIGHT", 8.)):
+            result = run(controller="pd", duration=.005)
+        np.testing.assert_allclose(result["payload"][0], [1, 2, 8, 0, 0, 0])
+        np.testing.assert_allclose(result["goal"], [[4, 6, 8], [4, 6, 8]])
 
     def test_pd_controller_can_run_and_log(self):
-        sim = Simulation(controller_name="pd", duration=.1).run()
-        self.assertEqual(sim.controller_name, "pd")
-        self.assertFalse(sim.speed_limit_enforced)
-        self.assertTrue(np.isfinite(sim.state).all())
-        self.assertGreater(sim.acceleration[0], 0)
+        result = run(controller="pd", duration=.1)
+        self.assertTrue(np.all(result["controller"] == "pd"))
+        self.assertFalse(result["speed_limit_enforced"].any())
+        self.assertTrue(np.isfinite(result["x"]).all())
+        self.assertGreater(result["u"][-1, 0], 0)
 
     def test_invalid_controller_timing_and_commands(self):
-        controller = RecordingController()
-        controller.period = .007
-        with self.assertRaises(ValueError):
-            Simulation(controller)
-        controller.period = .01
-        controller.compute_acceleration = lambda state, target: np.array([np.nan, 0, 0])
-        with self.assertRaises(ValueError):
-            Simulation(controller, duration=.01).run()
+        with patch.object(params, "DT_MPC", .007), self.assertRaises(ValueError):
+            run(controller="pd", duration=.01)
+        with patch("simulation.MPC") as constructor, self.assertRaises(ValueError):
+            constructor.return_value.solve.return_value = np.array([np.nan, 0, 0])
+            run(duration=.01)
 
     def test_read_log_rejects_time_reversal_and_missing_columns(self):
-        sim = Simulation(controller_name="pd", duration=.01).run()
+        result = run(controller="pd", duration=.01)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.csv"
-            sim.rows[-1]["time_s"] = 0
-            sim.save(path)
+            result["t"][-1] = 0
+            save_result(result, path)
             with self.assertRaisesRegex(ValueError, "strictly increasing"):
                 read_log(path)
             path.write_text("time_s,other\n0,1\n")
@@ -93,9 +102,9 @@ class SimulationIOTests(unittest.TestCase):
         import matplotlib.pyplot as plt
         from plot_simout import plot_log
 
-        sim = Simulation(controller_name="pd", duration=.02).run()
+        result = run(controller="pd", duration=.02)
         with tempfile.TemporaryDirectory() as directory:
-            path = sim.save(Path(directory) / "run.csv")
+            path = save_result(result, Path(directory) / "run.csv")
             data = read_log(path)
             fig = plot_log(data)
             self.assertEqual(len(fig.axes), 8)
