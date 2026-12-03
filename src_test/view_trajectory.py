@@ -4,7 +4,7 @@ Show the simulated trajectories over the excavation point cloud with viser
 import time
 
 import params
-from sim import REPO_ROOT, run
+from sim import CASES, COLORS, REPO_ROOT, run
 from terrain import read_ply
 
 import matplotlib
@@ -23,9 +23,7 @@ def rgb(name):
 
 def main():
     points = read_ply(REPO_ROOT / "data/excavation/excavation.ply")[::10]
-    cases = {"tracking cost": False, "tracking + AGL cost": True}
-    colors = {"tracking cost": "tab:blue", "tracking + AGL cost": "tab:orange"}
-    logs = {name: run(points, use_h_ref) for name, use_h_ref in cases.items()}
+    logs = {name: run(points, method, use_h_ref) for name, (method, use_h_ref) in CASES.items()}
 
     server = viser.ViserServer()
 
@@ -39,13 +37,13 @@ def main():
     handles = {}
     for name, log in logs.items():
         X = log["x"]
-        color = rgb(colors[name])
+        color = rgb(COLORS[name])
         server.scene.add_spline_catmull_rom(f"/{name}/payload_path", points=X[:, 6:9], color=color, thickness=0.08)
         server.scene.add_spline_catmull_rom(f"/{name}/drone_path", points=X[:, 0:3], color=color, thickness=0.04)
         handles[name] = {
             "drone": server.scene.add_icosphere(f"/{name}/drone", radius=0.4, color=color),
             "payload": server.scene.add_icosphere(f"/{name}/payload", radius=params.R_CYL/2, color=color),
-            "closest": server.scene.add_icosphere(f"/{name}/closest_point", radius=0.15, color=rgb("red")),
+            "closest": server.scene.add_icosphere(f"/{name}/closest_point", radius=0.15, color=rgb("magenta")),
         }
 
     t_end = max(log["t"][-1] for log in logs.values())
@@ -63,7 +61,7 @@ def main():
             handles[name]["payload"].position = p_L
             handles[name]["closest"].position = c
             server.scene.add_line_segments(f"/{name}/cable", points=np.array([[p_D, p_L], [p_L, c]]),
-                                           colors=np.array([[rgb("black")] * 2, [rgb("red")] * 2]),
+                                           colors=np.array([[rgb("black")] * 2, [rgb("magenta")] * 2]),
                                            thickness=0.03)
 
     slider.on_update(lambda _: update(slider.value))

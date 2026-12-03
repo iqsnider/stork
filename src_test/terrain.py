@@ -1,6 +1,10 @@
 import params
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
+
+# distance field grid axis, relative to the payload at time t
+FIELD_AXIS = np.arange(-params.SENSE_RADIUS, params.SENSE_RADIUS + params.VOXEL/2, params.VOXEL)
 
 
 def read_ply(path):
@@ -66,3 +70,31 @@ def closest_point(C, p_L):
     n = (q - c)/d if d > 0 else np.array([0, 0, 1])  # point inside the cylinder, push up
 
     return c, d, n
+
+
+def plane_terrain(C, p_L):
+    """
+    Closest point, clearance and MPC terrain parameters [n, d - n^T p_L] for the plane method
+    """
+    c, d, n = closest_point(C, p_L)
+    T = np.concatenate([n, [d - n @ p_L]])
+
+    return c, d, T
+
+
+def field_terrain(C, p_L):
+    """
+    Closest point, clearance and MPC terrain parameters [p_L, D] for the distance field method
+    D is the distance to the nearest occupied voxel, the voxel occupancy downsamples the points
+    """
+    n = len(FIELD_AXIS)
+    idx = np.round((C - p_L)/params.VOXEL).astype(int) + n//2
+    occupied = np.zeros((n, n, n), dtype=bool)
+    occupied[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+    D = distance_transform_edt(~occupied, sampling=params.VOXEL)
+
+    c = C[np.argmin(np.linalg.norm(C - p_L, axis=1))]
+    d = D[n//2, n//2, n//2] - params.R_SAFE
+    T = np.concatenate([p_L, D.ravel(order="F")])
+
+    return c, d, T

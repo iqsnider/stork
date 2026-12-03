@@ -13,10 +13,19 @@ import params
 from inner_loop_controller import ArduPilotFlightController
 from model import tether_ode
 from mpc import TerrainMPC
-from terrain import read_ply, ground_height, sense, closest_point
+from terrain import read_ply, ground_height, sense, plane_terrain, field_terrain
 
 import matplotlib.pyplot as plt
 import numpy as np
+
+# name: (terrain method, use the AGL cost)
+CASES = {
+    "plane, tracking cost": ("plane", False),
+    "plane, tracking + AGL cost": ("plane", True),
+    "field, tracking cost": ("field", False),
+    "field, tracking + AGL cost": ("field", True),
+}
+COLORS = dict(zip(CASES, ["tab:blue", "tab:orange", "tab:green", "tab:red"]))
 
 
 def rk4(f, x, u, dt):
@@ -32,7 +41,7 @@ def rk4(f, x, u, dt):
     return x_next
 
 
-def run(points, use_h_ref):
+def run(points, method, use_h_ref):
     """
     Fly the payload from A to B, logged at the MPC rate
     """
@@ -48,7 +57,8 @@ def run(points, use_h_ref):
     x[0:3] = p_A + [0, 0, L + stretch]
     x[6:9] = p_A
 
-    mpc = TerrainMPC(x_B, use_h_ref)
+    mpc = TerrainMPC(x_B, use_h_ref, method)
+    terrain = plane_terrain if method == "plane" else field_terrain
     ctrl = ArduPilotFlightController()
     steps = round(params.DT_MPC/params.DT_SIM)
     log = {"t": [], "x": [], "u": [], "c": [], "d": [], "agl": [], "solve": []}
@@ -57,13 +67,13 @@ def run(points, use_h_ref):
     t = 0
     while t < params.T_MAX and (np.linalg.norm(x[6:8] - p_B[:2]) > 0.2 or np.linalg.norm(x[9:12]) > 0.1):
         C = sense(points, x[6:9])
-        c, d, n = closest_point(C, x[6:9])
+        c, d, T = terrain(C, x[6:9])
 
         # horizontal acceleration from tilt, inverse of the inner loop small angle map
         a_D = [g*x[13], -g*x[12]]
 
         tic = time.perf_counter()
-        a_des = mpc.solve(np.concatenate([x[:12], a_D]), d, n)
+        a_des = mpc.solve(np.concatenate([x[:12], a_D]), T)
         log["solve"].append(time.perf_counter() - tic)
 
         log["t"].append(t)
@@ -85,12 +95,9 @@ def run(points, use_h_ref):
 
 def main():
     points = read_ply(REPO_ROOT / "data/excavation/excavation.ply")[::10]
-    cases = {"tracking cost": False, "tracking + AGL cost": True}
-    colors = {"tracking cost": "tab:blue", "tracking + AGL cost": "tab:orange"}
-
     logs = {}
-    for name, use_h_ref in cases.items():
-        log = run(points, use_h_ref)
+    for name, (method, use_h_ref) in CASES.items():
+        log = run(points, method, use_h_ref)
         logs[name] = log
         X = log["x"]
         print(f"{name}: {log['t'][-1]:.1f} s, "
@@ -106,11 +113,11 @@ def main():
     for name, log in logs.items():
         X = log["x"]
         swing = np.degrees(np.arctan2(np.linalg.norm(X[:, 6:8] - X[:, 0:2], axis=1), X[:, 2] - X[:, 8]))
-        ax[0, 0].plot(X[:, 6], X[:, 8], color=colors[name], label=f"payload, {name}")
-        ax[0, 0].plot(X[:, 0], X[:, 2], "--", color=colors[name], label=f"drone, {name}")
-        ax[0, 1].plot(log["t"], log["agl"], color=colors[name], label=name)
-        ax[1, 0].plot(log["t"], np.linalg.norm(X[:, 9:12], axis=1), color=colors[name], label=name)
-        ax[1, 1].plot(log["t"], swing, color=colors[name], label=name)
+        ax[0, 0].plot(X[:, 6], X[:, 8], color=COLORS[name], label=f"payload, {name}")
+        ax[0, 0].plot(X[:, 0], X[:, 2], "--", color=COLORS[name], label=f"drone, {name}")
+        ax[0, 1].plot(log["t"], log["agl"], color=COLORS[name], label=name)
+        ax[1, 0].plot(log["t"], np.linalg.norm(X[:, 9:12], axis=1), color=COLORS[name], label=name)
+        ax[1, 1].plot(log["t"], swing, color=COLORS[name], label=name)
 
     ax[0, 1].axhline(params.H_REF + params.H_B, color="black", linestyle=":", label="AGL target")
     ax[1, 0].axhline(params.V_MAX, color="black", linestyle=":", label="v_max")
