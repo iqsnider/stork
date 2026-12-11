@@ -6,6 +6,7 @@ same point a KD-tree query on the sampled cloud would, without building the clou
 import params
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 class Rectangle:
@@ -61,6 +62,10 @@ class WallTerrain:
 
         self.surfaces = [ground, wall]
 
+        # sampled cloud and its KD-tree for the lidar radius queries, the closest point does not need them
+        self.cloud = self.points()
+        self.tree = cKDTree(self.cloud)
+
     def points(self):
         """
         Sampled point cloud of the terrain, for plots and the viser scene
@@ -77,3 +82,11 @@ class WallTerrain:
         c_t = C[np.argmin(np.linalg.norm(C - p_L, axis=1))]
 
         return c_t
+
+    def sensed_points(self, p_L, radius):
+        """
+        Points in the sampled cloud within radius of the payload position, same as terrain.sensed_points
+        """
+        S = self.cloud[self.tree.query_ball_point(p_L, radius)]
+
+        return S

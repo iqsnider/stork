@@ -2,6 +2,7 @@
 Plots of the saved runs, run velocity_step.py or route_sim.py first.
     python3 paper/plot.py velocity_step
     python3 paper/plot.py route
+    python3 paper/plot.py route_vel
     python3 paper/plot.py wall
 """
 import params
@@ -43,12 +44,11 @@ def plot_velocity_step():
     axs[1].set_xlabel("t [s]")
 
 
-def plot_route():
+def plot_route(runs, title):
     """
     Top view of the route and the payload paths, the payload clearance over the flight, and the side profile of each
-    run, from route_lqr.csv and route_mpc.csv
+    run. runs is a list of (name, run loaded with load_run, color)
     """
-    runs = [("LQR", load_run("route_lqr"), "red"), ("MPC", load_run("route_mpc"), "blue")]
     route = Route(load_waypoints(ROUTE_FILE)[:params.N_WAYPOINTS])
 
     for name, df, color in runs:
@@ -75,7 +75,7 @@ def plot_route():
     axs[1].set_xlabel("t [s]")
     axs[1].set_ylabel("distance to terrain [m]")
     axs[1].legend()
-    fig.suptitle("Unittest Route")
+    fig.suptitle(title)
 
     # side profile of each run, the drone and payload heights with the point cloud points directly below the drone,
     # against the horizontal distance the drone has flown
@@ -88,7 +88,8 @@ def plot_route():
     tree_xy = cKDTree(points[:, 0:2])  # 2d KD-tree of the cloud xy, built once
     rng = np.random.default_rng(0)  # same subsample every time
 
-    fig, axs = plt.subplots(2, 1, figsize=(14, 8), sharey=True)
+    fig, axs = plt.subplots(len(runs), 1, figsize=(14, 4*len(runs)), sharey=True, squeeze=False)
+    axs = axs[:, 0]
     for ax, (name, df, color) in zip(axs, runs):
         X_run = df[STATE_COLUMNS].to_numpy()
         # horizontal distance flown by the drone at each logged step
@@ -116,8 +117,8 @@ def plot_route():
         ax.plot(s_drone, df["ref_z"], color="black", linestyle=":", linewidth=2, label=f"z_ref {name}")
         ax.set_ylabel("z [m]")
         ax.legend()
-    axs[1].set_xlabel("horizontal distance flown by the drone [m]")
-    fig.suptitle("Side Profile, Unittest Route")
+    axs[-1].set_xlabel("horizontal distance flown by the drone [m]")
+    fig.suptitle(f"Side Profile, {title}")
 
 
 def plot_wall():
@@ -153,7 +154,7 @@ def plot_wall():
     axs[0].set_aspect("equal")
     axs[0].legend()
     axs[1].axhline(params.h_ref, color="black", linestyle="--", label="height reference")
-    axs[1].axhline(params.margin, color="black", linestyle=":", label="sphere margin")
+    axs[1].axhline(params.SPHERE_RADIUS, color="black", linestyle=":", label="sphere radius")
     axs[1].set_xlabel("t [s]")
     axs[1].set_ylabel("distance to terrain [m]")
     axs[1].legend()
@@ -180,13 +181,15 @@ def plot_wall():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("sim", choices=["velocity_step", "route", "wall"], help="which saved runs to plot")
+    parser.add_argument("sim", choices=["velocity_step", "route", "route_vel", "wall"], help="which saved runs to plot")
     args = parser.parse_args()
 
     if args.sim == "velocity_step":
         plot_velocity_step()
     elif args.sim == "route":
-        plot_route()
+        plot_route([("LQR", load_run("route_lqr"), "red"), ("MPC", load_run("route_mpc"), "blue")], "Unittest Route")
+    elif args.sim == "route_vel":
+        plot_route([("MPC", load_run("route_vel_mpc"), "blue")], "Unittest Route, Velocity Tracking MPC")
     else:
         plot_wall()
     plt.show()

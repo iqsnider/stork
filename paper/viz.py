@@ -4,6 +4,7 @@ Plays back the saved route runs, run route_sim.py first, or the wall runs with -
     python3 paper/viz.py
     python3 paper/viz.py --mpc-only
     python3 paper/viz.py --sim wall
+    python3 paper/viz.py --sim route_vel  (MPC only, route_vel_sim.py has no LQR run)
 """
 import params
 from log import load_run, STATE_COLUMNS, CLOSEST_COLUMNS, REF_COLUMNS
@@ -121,10 +122,10 @@ def show_closest_points(server, name, X_run, C_run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mpc-only", action="store_true", help="show only the MPC run")
-    parser.add_argument("--sim", choices=["route", "wall"], default="route", help="which saved runs to play back")
+    parser.add_argument("--sim", choices=["route", "route_vel", "wall"], default="route", help="which saved runs to play back")
     args = parser.parse_args()
 
-    if args.sim == "route":
+    if args.sim in ("route", "route_vel"):
         points = read_ply(CLOUD_FILE)
         waypoints = load_waypoints(ROUTE_FILE)
         plan = Route(waypoints).plan
@@ -135,9 +136,10 @@ def main():
         waypoints = np.array([[0, 0, params.h_ref], [x_end, 0, params.h_ref]])
         plan = waypoints
 
-    # runs saved by route_sim.py or wall_sim.py
+    # runs saved by route_sim.py, route_vel_sim.py or wall_sim.py, route_vel_sim.py only has the MPC
     runs = {}
-    controllers = [("mpc", (0, 0, 255))] if args.mpc_only else [("lqr", (255, 0, 0)), ("mpc", (0, 0, 255))]
+    mpc_only = args.mpc_only or args.sim == "route_vel"
+    controllers = [("mpc", (0, 0, 255))] if mpc_only else [("lqr", (255, 0, 0)), ("mpc", (0, 0, 255))]
     for name, color in controllers:
         df = load_run(f"{args.sim}_{name}")
         runs[name] = (df["t"].to_numpy(), df[STATE_COLUMNS].to_numpy(), df[CLOSEST_COLUMNS].to_numpy(),

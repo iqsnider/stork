@@ -56,6 +56,7 @@ def solve_cftoc(N, Q, R, P, x0, X_ref, u_prev):
     opti = ca.Opti()
     x = opti.variable(nx, N+1)
     u = opti.variable(nu, N)
+    opti.set_initial(x, np.tile(x0[:, None], (1, N+1)))  # warm start the states at x0 instead of zero
 
     # cost
     # terminal cost
@@ -125,37 +126,49 @@ def outerloop_baseline_controller_w_height_tracking(x, p_L_ref, v_L_ref, z_ref):
 
 
 # MPC that uses velocity tracking and position tracking with height reference
-def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, P, x0, X_ref, u_prev, c_t, z_ref):
+def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_prev, S, W, z_ref):
     """
-    solve_cftoc with the payload height reference z_ref over the horizon.
-    The payload stays inside the sphere centered on the payload at x0 with radius the distance to c_t, margin from
-    its edge, the sphere holds no lidar points since c_t is the closest one. The sphere is rebuilt from the new closest
-    point every MPC step
+    solve_cftoc with the payload height reference z_ref over the horizon, no terminal cost other than the stage cost Q
+    on the last state, a penalty on the input change between steps
+    and a vertical slew limit, so the commands stay smooth and don't excite the swing.
+    Every point s_i in S (M by 3) stays out of the SPHERE_RADIUS sphere around the payload, |p_L - s_i| >= SPHERE_RADIUS.
+    That is not convex, so each is replaced by the tangent plane of the sphere around s_i that faces the payload at x0,
+    n_i'(p_L - s_i) >= SPHERE_RADIUS with n_i the unit normal from s_i to the payload, which is linear and implies the
+    sphere constraint. The planes together bound a convex region around the payload.
+    Each plane has its own slack with a quadratic penalty weighted by W_i in [0, 1] (TrackedPoints), so the planes fade
+    in and out between MPC steps, and the payload stops where the pull of the reference balances the cost of going
+    inside the sphere
     """
     # height reference over the horizon
     X_ref = X_ref.copy()
     X_ref[6] = z_ref
     X_ref[9] = 0
 
-    # sphere radius
-    # d_t = np.linalg.norm(x0[4:7] - c_t)
-    # radius = d_t - params.margin
+    # tangent planes G p_L >= h, row i is n_i' and h_i = n_i' s_i + SPHERE_RADIUS, n_i the unit normal from s_i to the payload
+    G = (x0[4:7] - S)/np.linalg.norm(x0[4:7] - S, axis=1, keepdims=True)
+    h = np.sum(G*S, axis=1) + params.SPHERE_RADIUS
 
     # initialize the optimization problem
     opti = ca.Opti()
     x = opti.variable(nx, N+1)
     u = opti.variable(nu, N)
-    # eps = opti.variable(N)  # slack on the sphere constraint, a hard limit can go infeasible under model mismatch
+    eps = opti.variable(len(S), N)  # slack on each plane at each step
     opti.set_initial(x, np.tile(x0[:, None], (1, N+1)))  # warm start the states at x0 instead of zero
 
     # cost
-    # terminal cost
-    cost = (x[:, N] - X_ref[:, N]).T @ P @ (x[:, N] - X_ref[:, N])
+    # terminal cost, the same as the stage cost
+    cost = (x[:, N] - X_ref[:, N]).T @ Q @ (x[:, N] - X_ref[:, N])
     # stage cost
     for k in range(N):
         cost += (x[:, k] - X_ref[:, k]).T @ Q @ (x[:, k] - X_ref[:, k]) + u[:, k].T @ R @ u[:, k]
-    # slack penalty
-    # cost += params.slack_weight*ca.sum1(eps)
+    # input change penalty, from the command applied last step
+    for k in range(N):
+        du = u[:, k] - (u_prev if k == 0 else u[:, k-1])
+        cost += du.T @ params.R_DELTA @ du
+    # slack penalty, quadratic so going deeper into the sphere costs more and balances the reference, each plane
+    # weighted by how far it has faded in
+    if len(S) > 0:
+        cost += params.slack_weight*ca.sum1(ca.DM(W)*ca.sum2(eps**2))
     opti.minimize(cost)
 
     # constraints
@@ -173,9 +186,15 @@ def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, P, x0, X_ref, u
             u_last = u[0:2, k-1]
         opti.subject_to(opti.bounded(-params.ACCEL_RATE_MAX*params.dt_mpc, u[0:2, k] - u_last,
                                      params.ACCEL_RATE_MAX*params.dt_mpc))
-        # sphere constraint, the payload stays inside the sphere centered on the payload at x0
-        # opti.subject_to(ca.sumsqr(x[4:7, k+1] - x0[4:7]) <= radius**2 + eps[k])  # slack on the squared radius keeps it convex
-        # opti.subject_to(eps[k] >= 0)
+        # vertical slew limit
+        u_last_z = u_prev[2] if k == 0 else u[2, k-1]
+        opti.subject_to(opti.bounded(-params.ACCEL_RATE_MAX_Z*params.dt_mpc, u[2, k] - u_last_z,
+                                     params.ACCEL_RATE_MAX_Z*params.dt_mpc))
+        # sphere constraint, the payload stays on the payload side of every tangent plane
+        if len(S) > 0:
+            opti.subject_to(ca.mtimes(ca.DM(G), x[4:7, k+1]) >= ca.DM(h) - eps[:, k])
+    if len(S) > 0:
+        opti.subject_to(ca.vec(eps) >= 0)
 
     # solve
     opti.solver("ipopt", {"print_time": False, "ipopt.print_level": 0})

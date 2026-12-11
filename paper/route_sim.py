@@ -3,11 +3,11 @@ Simulate the baseline LQR and MPC controllers along the unittest route in the ex
 Same plant, inner loop and physical constraints as the velocity step, with the height reference from the closest point
 """
 import params
-from model import P, nu
+from model import nu
 from plant import step_plant, hover_state
 from controllers import (height_reference_from_point, outerloop_baseline_controller_w_height_tracking,
                          solve_cftoc_w_height_tracking_and_sphere_constraint)
-from terrain import read_ply, closest_point
+from terrain import read_ply, closest_point, sensed_points, voxel_downsample, prune_shadowed_points, nearest_points, TrackedPoints
 from route import Route, load_waypoints
 from log import REPO_ROOT, save_run
 
@@ -77,7 +77,9 @@ def sim_route_lqr(route, tree, points, t_start, speed):
 def sim_route_mpc(route, tree, points, t_start, speed):
     """
     Same start and route as the baseline, the MPC runs at MPC_FREQUENCY.
-    The horizon reference follows the route ahead and stops at the next corner, so the MPC sees the corners and the end
+    The horizon reference follows the route ahead and stops at the next corner, so the MPC sees the corners and the end.
+    The height reference comes from the closest point, the sphere constraint from the N_SPHERE_POINTS closest
+    downsampled sensed points that are not behind a closer point's plane, faded in and out over T_FADE
     """
     dt_mpc = params.dt_mpc
     x = hover_state(route.plan[0])
@@ -91,6 +93,7 @@ def sim_route_mpc(route, tree, points, t_start, speed):
     X[0] = x[0:12]
     T_solve = np.zeros(len(t) - 1)  # [s] MPC solve time each step
     u_prev = np.zeros(nu)  # hovering at the start
+    tracked = TrackedPoints(params.VOXEL_SIZE, params.T_FADE, params.dt_mpc)  # sphere constraint points across steps
     for k in tqdm(range(len(t) - 1), desc="MPC"):
         s_now = s  # reference distance along the route this step, route.reference returns the next one
         p_ref, v_ref, s, t_hold = route.reference(s, t_hold, t[k], t_start, speed, x[6:9], dt_mpc)
@@ -99,10 +102,16 @@ def sim_route_mpc(route, tree, points, t_start, speed):
         C[k] = c_t
         z_ref = height_reference_from_point(x[6:9], c_t)
         Ref[k] = [p_ref[0], p_ref[1], z_ref]
+        # sensed points downsampled, without the ones behind a closer point's plane, the N_SPHERE_POINTS closest of
+        # them make the sphere constraint
+        S = voxel_downsample(sensed_points(tree, points, x[6:9], params.SENSING_RADIUS), params.VOXEL_SIZE)
+        S = prune_shadowed_points(S, x[6:9], params.PRUNE_TOL)
+        S = nearest_points(S, x[6:9], params.N_SPHERE_POINTS)
+        S, W = tracked.update(S)  # planes fade in and out instead of jumping
         x0 = x[[0, 1, 3, 4, 6, 7, 8, 9, 10, 11]]  # 10 state model, drops the drone vertical states
         tic = time.time()
-        feas, xOpt, uOpt, JOpt = solve_cftoc_w_height_tracking_and_sphere_constraint(params.N, params.Q, params.R, P,
-                                                                                     x0, X_ref, u_prev, c_t, z_ref)
+        feas, xOpt, uOpt, JOpt = solve_cftoc_w_height_tracking_and_sphere_constraint(params.N, params.Q, params.R,
+                                                                                     x0, X_ref, u_prev, S, W, z_ref)
         T_solve[k] = time.time() - tic
         if not feas:
             print(f"MPC infeasible at t = {t[k]:.1f} s, run stopped")
