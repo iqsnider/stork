@@ -1,0 +1,196 @@
+"""
+Plots of the saved runs, run velocity_step.py or route_sim.py first.
+    python3 paper/plot.py velocity_step
+    python3 paper/plot.py route
+    python3 paper/plot.py wall
+"""
+import params
+from log import load_run, STATE_COLUMNS, CLOSEST_COLUMNS
+from route import Route, load_waypoints
+from route_sim import CLOUD_FILE, ROUTE_FILE
+from terrain import read_ply
+
+import argparse
+
+import matplotlib.pyplot as plt
+import numpy as np
+from scipy.spatial import cKDTree
+
+BELOW_RADIUS = 0.25  # [m] horizontal radius around the drone xy that counts as directly below it
+SAMPLE_SPACING = 0.1  # [m] drone travel between the cloud samples, keeps the scatter small where the drone is slow
+MAX_SAMPLE_POINTS = 50  # most cloud points kept per sample, the full cloud puts millions in the scatter
+
+
+def plot_velocity_step():
+    """
+    Payload x position and velocity of both runs against the reference, from velocity_step_lqr.csv and
+    velocity_step_mpc.csv
+    """
+    lqr = load_run("velocity_step_lqr")
+    mpc = load_run("velocity_step_mpc")
+
+    fig, axs = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
+    axs[0].plot(lqr["t"], lqr["payload_x"], color="red", linewidth=2, label="payload LQR")
+    axs[0].plot(mpc["t"], mpc["payload_x"], color="blue", linewidth=2, label="payload MPC")
+    axs[0].plot(lqr["t"], lqr["ref_x"], color="black", linestyle="--", label="reference")
+    axs[0].set_ylabel("x [m]")
+    axs[1].plot(lqr["t"], lqr["payload_vx"], color="red", linewidth=2, label="payload LQR")
+    axs[1].plot(mpc["t"], mpc["payload_vx"], color="blue", linewidth=2, label="payload MPC")
+    axs[1].plot(lqr["t"], lqr["ref_vx"], color="black", linestyle="--", label="reference")
+    axs[1].set_ylabel("v_x [m/s]")
+    axs[0].legend()
+    axs[0].set_title("Velocity Step Response")
+    axs[1].set_xlabel("t [s]")
+
+
+def plot_route():
+    """
+    Top view of the route and the payload paths, the payload clearance over the flight, and the side profile of each
+    run, from route_lqr.csv and route_mpc.csv
+    """
+    runs = [("LQR", load_run("route_lqr"), "red"), ("MPC", load_run("route_mpc"), "blue")]
+    route = Route(load_waypoints(ROUTE_FILE)[:params.N_WAYPOINTS])
+
+    for name, df, color in runs:
+        # payload distance to the closest point
+        df["clearance"] = np.linalg.norm(df[STATE_COLUMNS[6:9]].to_numpy() - df[CLOSEST_COLUMNS].to_numpy(), axis=1)
+        print(f"{name}: {len(df)} steps, t {df['t'].iloc[0]:.1f} to {df['t'].iloc[-1]:.1f} s, "
+              f"min payload clearance {df['clearance'].min():.3f} m")
+        if "solve_time" in df:
+            print(f"{name} solve time per step: mean {1000*df['solve_time'].mean():.1f} ms, "
+                  f"max {1000*df['solve_time'].max():.1f} ms, MPC period {1000*params.dt_mpc:.0f} ms")
+
+    # top view of the route and the paths, and the payload clearance over the flight
+    fig, axs = plt.subplots(1, 2, figsize=(14, 5))
+    axs[0].plot(route.plan[:, 0], route.plan[:, 1], color="black", linestyle="--", marker="o", label="route")
+    for name, df, color in runs:
+        axs[0].plot(df["payload_x"], df["payload_y"], color=color, linewidth=2, label=f"payload {name}")
+        axs[1].plot(df["t"], df["clearance"], color=color, linewidth=2, label=f"payload {name}")
+    axs[0].set_xlabel("x [m]")
+    axs[0].set_ylabel("y [m]")
+    axs[0].set_aspect("equal")
+    axs[0].legend()
+    axs[1].axhline(params.h_ref, color="black", linestyle="--", label="height reference")
+    axs[1].axhline(params.margin, color="black", linestyle=":", label="sphere margin")
+    axs[1].set_xlabel("t [s]")
+    axs[1].set_ylabel("distance to terrain [m]")
+    axs[1].legend()
+    fig.suptitle("Unittest Route")
+
+    # side profile of each run, the drone and payload heights with the point cloud points directly below the drone,
+    # against the horizontal distance the drone has flown
+    # the payload hangs behind the drone when it swings, so its height is plotted at the drone's distance, not its own
+    points = read_ply(CLOUD_FILE)
+    # only the cloud within BELOW_RADIUS of the drone paths, the KD-tree of the full cloud takes seconds to build
+    drone_xy = np.vstack([df[["drone_x", "drone_y"]].to_numpy() for name, df, color in runs])
+    d_path, _ = cKDTree(drone_xy).query(points[:, 0:2], distance_upper_bound=BELOW_RADIUS, workers=-1)
+    points = points[np.isfinite(d_path)]
+    tree_xy = cKDTree(points[:, 0:2])  # 2d KD-tree of the cloud xy, built once
+    rng = np.random.default_rng(0)  # same subsample every time
+
+    fig, axs = plt.subplots(2, 1, figsize=(14, 8), sharey=True)
+    for ax, (name, df, color) in zip(axs, runs):
+        X_run = df[STATE_COLUMNS].to_numpy()
+        # horizontal distance flown by the drone at each logged step
+        step_len = np.linalg.norm(np.diff(X_run[:, 0:2], axis=0), axis=1)
+        s_drone = np.concatenate([[0], np.cumsum(step_len)])  # [m]
+
+        # cloud points within BELOW_RADIUS of the drone xy, every SAMPLE_SPACING of travel
+        s_below = []
+        z_below = []
+        s_next = 0
+        for k in range(len(X_run)):
+            if s_drone[k] < s_next:
+                continue
+            s_next = s_drone[k] + SAMPLE_SPACING
+            idx = tree_xy.query_ball_point(X_run[k, 0:2], BELOW_RADIUS)
+            if len(idx) > MAX_SAMPLE_POINTS:
+                idx = rng.choice(idx, MAX_SAMPLE_POINTS, replace=False)
+            s_below.extend([s_drone[k]]*len(idx))
+            z_below.extend(points[idx, 2])
+
+        ax.scatter(np.array(s_below), np.array(z_below), s=1, color="gray", label="cloud points below the drone")
+        ax.plot(s_drone, X_run[:, 2], color=color, linestyle="--", linewidth=2, label=f"drone {name}")
+        ax.plot(s_drone, X_run[:, 8], color=color, linewidth=2, label=f"payload {name}")
+        # payload height reference z_ref from the closest point, the one fed to the controller each step
+        ax.plot(s_drone, df["ref_z"], color="black", linestyle=":", linewidth=2, label=f"z_ref {name}")
+        ax.set_ylabel("z [m]")
+        ax.legend()
+    axs[1].set_xlabel("horizontal distance flown by the drone [m]")
+    fig.suptitle("Side Profile, Unittest Route")
+
+
+def plot_wall():
+    """
+    Top view of the wall and the payload paths, the payload clearance over the flight, and the side profile of each run
+    in the vertical plane of the flight path y = 0, from wall_lqr.csv and wall_mpc.csv (wall_sim.py)
+    """
+    runs = [("LQR", load_run("wall_lqr"), "red"), ("MPC", load_run("wall_mpc"), "blue")]
+
+    for name, df, color in runs:
+        # payload distance to the closest point
+        df["clearance"] = np.linalg.norm(df[STATE_COLUMNS[6:9]].to_numpy() - df[CLOSEST_COLUMNS].to_numpy(), axis=1)
+        print(f"{name}: {len(df)} steps, t {df['t'].iloc[0]:.1f} to {df['t'].iloc[-1]:.1f} s, "
+              f"min payload clearance {df['clearance'].min():.3f} m at t {df['t'][df['clearance'].idxmin()]:.1f} s")
+        if "solve_time" in df:
+            print(f"{name} solve time per step: mean {1000*df['solve_time'].mean():.1f} ms, "
+                  f"max {1000*df['solve_time'].max():.1f} ms, MPC period {1000*params.dt_mpc:.0f} ms")
+
+    # wall ends in the top view, along the wall from where it crosses the path
+    d_wall = np.array([np.cos(params.WALL_ANGLE), np.sin(params.WALL_ANGLE)])
+    p_cross = np.array([params.WALL_X_CROSS, 0])
+    wall = np.array([p_cross - params.WALL_LEN_BEFORE*d_wall, p_cross + params.WALL_LEN_AFTER*d_wall])
+
+    # top view of the wall and the paths, and the payload clearance over the flight
+    fig, axs = plt.subplots(1, 2, figsize=(14, 5))
+    axs[0].plot(wall[:, 0], wall[:, 1], color="black", linewidth=4, label="wall")
+    axs[0].plot(runs[0][1]["ref_x"], runs[0][1]["ref_y"], color="black", linestyle="--", label="reference")
+    for name, df, color in runs:
+        axs[0].plot(df["payload_x"], df["payload_y"], color=color, linewidth=2, label=f"payload {name}")
+        axs[1].plot(df["t"], df["clearance"], color=color, linewidth=2, label=f"payload {name}")
+    axs[0].set_xlabel("x [m]")
+    axs[0].set_ylabel("y [m]")
+    axs[0].set_aspect("equal")
+    axs[0].legend()
+    axs[1].axhline(params.h_ref, color="black", linestyle="--", label="height reference")
+    axs[1].axhline(params.margin, color="black", linestyle=":", label="sphere margin")
+    axs[1].set_xlabel("t [s]")
+    axs[1].set_ylabel("distance to terrain [m]")
+    axs[1].legend()
+    for ax in axs:
+        ax.grid(True)
+    fig.suptitle("Diagonal Wall")
+
+    # side profile in the plane of the flight path, the ground and the wall where it crosses the path
+    fig, axs = plt.subplots(2, 1, figsize=(14, 8), sharex=True, sharey=True)
+    for ax, (name, df, color) in zip(axs, runs):
+        ax.axhline(0, color="gray", linewidth=3, label="ground")
+        ax.plot([params.WALL_X_CROSS]*2, [0, params.WALL_HEIGHT], color="black", linewidth=4,
+                label="wall on the path")
+        ax.plot(df["drone_x"], df["drone_z"], color=color, linestyle="--", linewidth=2, label=f"drone {name}")
+        ax.plot(df["payload_x"], df["payload_z"], color=color, linewidth=2, label=f"payload {name}")
+        # payload height reference z_ref from the closest point, the one fed to the controller each step
+        ax.plot(df["payload_x"], df["ref_z"], color="black", linestyle=":", linewidth=2, label=f"z_ref {name}")
+        ax.set_ylabel("z [m]")
+        ax.grid(True)
+        ax.legend()
+    axs[1].set_xlabel("x [m]")
+    fig.suptitle("Side Profile, Diagonal Wall")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("sim", choices=["velocity_step", "route", "wall"], help="which saved runs to plot")
+    args = parser.parse_args()
+
+    if args.sim == "velocity_step":
+        plot_velocity_step()
+    elif args.sim == "route":
+        plot_route()
+    else:
+        plot_wall()
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
