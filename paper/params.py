@@ -36,13 +36,11 @@ Q = q_weight*np.diag([0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1, 1, 1])
 Q_VEL = q_weight*np.diag([0, 0, 0.5, 0.5, 0, 0, 1, 1, 1, 1])
 rho = 1
 R = rho*np.diag([1, 1, 1])
-R_DELTA = 10*np.diag([1, 1, 1])  # MPC weight on the change of the input between steps, smooth commands don't excite the swing
 
 # input limits
 u_max_h = 3  # [m/s^2] horizontal acceleration magnitude
 u_max_z = 3  # [m/s^2] vertical acceleration
 ACCEL_RATE_MAX = GRAVITY*TILT_RATE_MAX  # [m/s^3] horizontal acceleration slew limit, a_h is about g*tilt near hover
-ACCEL_RATE_MAX_Z = ACCEL_RATE_MAX  # [m/s^3] vertical acceleration slew limit in the MPC, placeholder
 SWING_MAX = TETHER_LEN*np.sin(np.radians(15))  # [m] horizontal drone to payload offset, placeholder
 
 # rates

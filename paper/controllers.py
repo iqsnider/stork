@@ -129,8 +129,7 @@ def outerloop_baseline_controller_w_height_tracking(x, p_L_ref, v_L_ref, z_ref):
 def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_prev, S, W, z_ref):
     """
     solve_cftoc with the payload height reference z_ref over the horizon, no terminal cost other than the stage cost Q
-    on the last state, a penalty on the input change between steps
-    and a vertical slew limit, so the commands stay smooth and don't excite the swing.
+    on the last state.
     Every point s_i in S (M by 3) stays out of the SPHERE_RADIUS sphere around the payload, |p_L - s_i| >= SPHERE_RADIUS.
     That is not convex, so each is replaced by the tangent plane of the sphere around s_i that faces the payload at x0,
     n_i'(p_L - s_i) >= SPHERE_RADIUS with n_i the unit normal from s_i to the payload, which is linear and implies the
@@ -161,10 +160,6 @@ def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_pr
     # stage cost
     for k in range(N):
         cost += (x[:, k] - X_ref[:, k]).T @ Q @ (x[:, k] - X_ref[:, k]) + u[:, k].T @ R @ u[:, k]
-    # input change penalty, from the command applied last step
-    for k in range(N):
-        du = u[:, k] - (u_prev if k == 0 else u[:, k-1])
-        cost += du.T @ params.R_DELTA @ du
     # slack penalty, quadratic so going deeper into the sphere costs more and balances the reference, each plane
     # weighted by how far it has faded in
     if len(S) > 0:
@@ -186,10 +181,6 @@ def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_pr
             u_last = u[0:2, k-1]
         opti.subject_to(opti.bounded(-params.ACCEL_RATE_MAX*params.dt_mpc, u[0:2, k] - u_last,
                                      params.ACCEL_RATE_MAX*params.dt_mpc))
-        # vertical slew limit
-        u_last_z = u_prev[2] if k == 0 else u[2, k-1]
-        opti.subject_to(opti.bounded(-params.ACCEL_RATE_MAX_Z*params.dt_mpc, u[2, k] - u_last_z,
-                                     params.ACCEL_RATE_MAX_Z*params.dt_mpc))
         # sphere constraint, the payload stays on the payload side of every tangent plane
         if len(S) > 0:
             opti.subject_to(ca.mtimes(ca.DM(G), x[4:7, k+1]) >= ca.DM(h) - eps[:, k])

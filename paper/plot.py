@@ -4,9 +4,10 @@ Plots of the saved runs, run velocity_step.py or route_sim.py first.
     python3 paper/plot.py route
     python3 paper/plot.py route_vel
     python3 paper/plot.py wall
+    python3 paper/plot.py paper
 """
 import params
-from log import load_run, STATE_COLUMNS, CLOSEST_COLUMNS
+from log import REPO_ROOT, load_run, STATE_COLUMNS, CLOSEST_COLUMNS
 from route import Route, load_waypoints
 from route_sim import CLOUD_FILE, ROUTE_FILE
 from terrain import read_ply
@@ -21,11 +22,16 @@ BELOW_RADIUS = 0.25  # [m] horizontal radius around the drone xy that counts as 
 SAMPLE_SPACING = 0.1  # [m] drone travel between the cloud samples, keeps the scatter small where the drone is slow
 MAX_SAMPLE_POINTS = 50  # most cloud points kept per sample, the full cloud puts millions in the scatter
 
+FIG_DIR = REPO_ROOT / "paper/figures"
+# paper figure style, LaTeX text to match the paper, sized for one IEEE column
+PAPER_RC = {"text.usetex": True, "font.family": "serif", "font.size": 10, "legend.fontsize": 9, "xtick.labelsize": 9,
+            "ytick.labelsize": 9, "lines.linewidth": 1.5}
+
 
 def plot_velocity_step():
     """
     Payload x position and velocity of both runs against the reference, from velocity_step_lqr.csv and
-    velocity_step_mpc.csv
+    velocity_step_mpc.csv. Only the LQR has a position reference, the MPC tracks the velocity reference only
     """
     lqr = load_run("velocity_step_lqr")
     mpc = load_run("velocity_step_mpc")
@@ -33,13 +39,14 @@ def plot_velocity_step():
     fig, axs = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
     axs[0].plot(lqr["t"], lqr["payload_x"], color="red", linewidth=2, label="payload LQR")
     axs[0].plot(mpc["t"], mpc["payload_x"], color="blue", linewidth=2, label="payload MPC")
-    axs[0].plot(lqr["t"], lqr["ref_x"], color="black", linestyle="--", label="reference")
+    axs[0].plot(lqr["t"], lqr["ref_x"], color="red", linestyle="--", label="LQR position reference")
     axs[0].set_ylabel("x [m]")
     axs[1].plot(lqr["t"], lqr["payload_vx"], color="red", linewidth=2, label="payload LQR")
     axs[1].plot(mpc["t"], mpc["payload_vx"], color="blue", linewidth=2, label="payload MPC")
-    axs[1].plot(lqr["t"], lqr["ref_vx"], color="black", linestyle="--", label="reference")
+    axs[1].plot(lqr["t"], lqr["ref_vx"], color="black", linestyle="--", label="velocity reference")
     axs[1].set_ylabel("v_x [m/s]")
     axs[0].legend()
+    axs[1].legend()
     axs[0].set_title("Velocity Step Response")
     axs[1].set_xlabel("t [s]")
 
@@ -179,9 +186,81 @@ def plot_wall():
     fig.suptitle("Side Profile, Diagonal Wall")
 
 
+def clearance(df):
+    """
+    Payload distance to the closest point at each logged step
+    """
+    return np.linalg.norm(df[STATE_COLUMNS[6:9]].to_numpy() - df[CLOSEST_COLUMNS].to_numpy(), axis=1)
+
+
+def plot_paper():
+    """
+    Paper figures from trunk's paper.ipynb, the velocity step response of the LQR and the MPC (velocity_step.py), and
+    the route trajectory and distance to terrain of the LQR (route_sim.py) and the velocity tracking MPC
+    (route_vel_sim.py), each saved as its own pdf FIG_DIR/<figure>_<controllers>_<SPEED>mps.pdf.
+    The LQR tracks a position reference formulated separately from the velocity reference of the MPC, the integral of
+    the step and the reference moving along the route.
+    The runs must have been simulated at params.SPEED
+    """
+    step_lqr = load_run("velocity_step_lqr")
+    step_mpc = load_run("velocity_step_mpc")
+    route_lqr = load_run("route_lqr")
+    route_vel_mpc = load_run("route_vel_mpc")
+    route = Route(load_waypoints(ROUTE_FILE)[:params.N_WAYPOINTS])
+    speed = params.SPEED
+    FIG_DIR.mkdir(exist_ok=True)
+
+    d_lqr = clearance(route_lqr)
+    d_vel_mpc = clearance(route_vel_mpc)
+    print(f"{speed} m/s: min payload clearance, LQR {d_lqr.min():.3f} m, MPC {d_vel_mpc.min():.3f} m, "
+          f"MPC solve time mean {1000*route_vel_mpc['solve_time'].mean():.1f} ms, "
+          f"max {1000*route_vel_mpc['solve_time'].max():.1f} ms")
+
+    with plt.rc_context(PAPER_RC):
+        # velocity step response
+        fig, axs = plt.subplots(2, 1, figsize=(3.5, 3.2), sharex=True)
+        axs[0].plot(step_lqr["t"], step_lqr["payload_x"], color="red", label="LQR")
+        axs[0].plot(step_mpc["t"], step_mpc["payload_x"], color="blue", label="MPC")
+        axs[0].plot(step_lqr["t"], step_lqr["ref_x"], color="red", linestyle="--", label="LQR position ref.")
+        axs[0].set_ylabel(r"$p_{L,1}$ [m]")
+        axs[0].legend(loc="upper left")
+        axs[1].plot(step_lqr["t"], step_lqr["payload_vx"], color="red")
+        axs[1].plot(step_mpc["t"], step_mpc["payload_vx"], color="blue")
+        axs[1].plot(step_lqr["t"], step_lqr["ref_vx"], color="black", linestyle="--", label="velocity ref.")
+        axs[1].set_ylabel(r"$v_{L,1}$ [m/s]")
+        axs[1].legend(loc="upper right")
+        axs[1].set_xlabel(r"$t$ [s]")
+        axs[0].set_title(f"Velocity Step Response, LQR vs MPC, {speed} m/s")
+        fig.savefig(FIG_DIR / f"velocity_step_response_lqr_mpc_{speed}mps.pdf", bbox_inches="tight")
+
+        # route trajectory, top view
+        fig, ax = plt.subplots(figsize=(3.5, 3.5))
+        ax.plot(route.plan[:, 0], route.plan[:, 1], color="black", linestyle="--", marker="o", label="route")
+        ax.plot(route_lqr["payload_x"], route_lqr["payload_y"], color="red", label="LQR")
+        ax.plot(route_vel_mpc["payload_x"], route_vel_mpc["payload_y"], color="blue", label="MPC")
+        ax.set_xlabel(r"$p_{L,1}$ [m]")
+        ax.set_ylabel(r"$p_{L,2}$ [m]")
+        ax.set_aspect("equal")
+        ax.legend()
+        ax.set_title(f"Route Payload Path, LQR vs MPC, {speed} m/s")
+        fig.savefig(FIG_DIR / f"route_payload_path_lqr_vel_mpc_{speed}mps.pdf", bbox_inches="tight")
+
+        # payload distance to terrain over the route
+        fig, ax = plt.subplots(figsize=(3.5, 2.4))
+        ax.plot(route_lqr["t"], d_lqr, color="red", label="LQR")
+        ax.plot(route_vel_mpc["t"], d_vel_mpc, color="blue", label="MPC")
+        ax.axhline(params.h_ref, color="black", linestyle="--", label=r"$h_\mathrm{ref}$")
+        ax.set_xlabel(r"$t$ [s]")
+        ax.set_ylabel(r"$d_t$ [m]")
+        ax.legend()
+        ax.set_title(f"Distance to Terrain, LQR vs MPC, {speed} m/s")
+        fig.savefig(FIG_DIR / f"route_distance_to_terrain_lqr_vel_mpc_{speed}mps.pdf", bbox_inches="tight")
+    print(f"saved figures to {FIG_DIR}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("sim", choices=["velocity_step", "route", "route_vel", "wall"], help="which saved runs to plot")
+    parser.add_argument("sim", choices=["velocity_step", "route", "route_vel", "wall", "paper"], help="which saved runs to plot")
     args = parser.parse_args()
 
     if args.sim == "velocity_step":
@@ -190,8 +269,10 @@ def main():
         plot_route([("LQR", load_run("route_lqr"), "red"), ("MPC", load_run("route_mpc"), "blue")], "Unittest Route")
     elif args.sim == "route_vel":
         plot_route([("MPC", load_run("route_vel_mpc"), "blue")], "Unittest Route, Velocity Tracking MPC")
-    else:
+    elif args.sim == "wall":
         plot_wall()
+    else:
+        plot_paper()
     plt.show()
 
 

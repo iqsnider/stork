@@ -7,7 +7,7 @@ from model import nu
 from plant import step_plant, hover_state
 from controllers import (height_reference_from_point, outerloop_baseline_controller_w_height_tracking,
                          solve_cftoc_w_height_tracking_and_sphere_constraint)
-from terrain import read_ply, closest_point, sensed_points, voxel_downsample, prune_shadowed_points, nearest_points, TrackedPoints
+from terrain import read_ply, closest_point
 from route import Route, load_waypoints
 from log import REPO_ROOT, save_run
 
@@ -78,8 +78,8 @@ def sim_route_mpc(route, tree, points, t_start, speed):
     """
     Same start and route as the baseline, the MPC runs at MPC_FREQUENCY.
     The horizon reference follows the route ahead and stops at the next corner, so the MPC sees the corners and the end.
-    The height reference comes from the closest point, the sphere constraint from the N_SPHERE_POINTS closest
-    downsampled sensed points that are not behind a closer point's plane, faded in and out over T_FADE
+    The height reference comes from the closest point, no sphere constraint, the terrain only enters through the
+    height reference
     """
     dt_mpc = params.dt_mpc
     x = hover_state(route.plan[0])
@@ -93,7 +93,6 @@ def sim_route_mpc(route, tree, points, t_start, speed):
     X[0] = x[0:12]
     T_solve = np.zeros(len(t) - 1)  # [s] MPC solve time each step
     u_prev = np.zeros(nu)  # hovering at the start
-    tracked = TrackedPoints(params.VOXEL_SIZE, params.T_FADE, params.dt_mpc)  # sphere constraint points across steps
     for k in tqdm(range(len(t) - 1), desc="MPC"):
         s_now = s  # reference distance along the route this step, route.reference returns the next one
         p_ref, v_ref, s, t_hold = route.reference(s, t_hold, t[k], t_start, speed, x[6:9], dt_mpc)
@@ -102,12 +101,9 @@ def sim_route_mpc(route, tree, points, t_start, speed):
         C[k] = c_t
         z_ref = height_reference_from_point(x[6:9], c_t)
         Ref[k] = [p_ref[0], p_ref[1], z_ref]
-        # sensed points downsampled, without the ones behind a closer point's plane, the N_SPHERE_POINTS closest of
-        # them make the sphere constraint
-        S = voxel_downsample(sensed_points(tree, points, x[6:9], params.SENSING_RADIUS), params.VOXEL_SIZE)
-        S = prune_shadowed_points(S, x[6:9], params.PRUNE_TOL)
-        S = nearest_points(S, x[6:9], params.N_SPHERE_POINTS)
-        S, W = tracked.update(S)  # planes fade in and out instead of jumping
+        # no sphere constraint points, the MPC skips the constraint
+        S = np.zeros((0, 3))
+        W = np.zeros(0)
         x0 = x[[0, 1, 3, 4, 6, 7, 8, 9, 10, 11]]  # 10 state model, drops the drone vertical states
         tic = time.time()
         feas, xOpt, uOpt, JOpt = solve_cftoc_w_height_tracking_and_sphere_constraint(params.N, params.Q, params.R,
@@ -137,19 +133,15 @@ def main():
     route = Route(waypoints[:params.N_WAYPOINTS])
     print(f"flight plan {len(route.leg_len)} legs, {route.s_wp[-1]:.1f} m")
 
+    # only the LQR is run, the MPC along the route comes from route_vel_sim.py
     t_lqr, X_lqr, C_lqr, Ref_lqr = sim_route_lqr(route, tree, points, params.T_START, params.SPEED)
-    t_mpc, X_mpc, C_mpc, Ref_mpc, T_solve_mpc = sim_route_mpc(route, tree, points, params.T_START, params.SPEED)
 
     # payload distance to the closest point
     d_lqr = np.linalg.norm(X_lqr[:, 6:9] - C_lqr, axis=1)
-    d_mpc = np.linalg.norm(X_mpc[:, 6:9] - C_mpc, axis=1)
-    print(f"min payload clearance, LQR {d_lqr.min():.3f} m, MPC {d_mpc.min():.3f} m")
-    print(f"MPC solve time per step: mean {1000*T_solve_mpc.mean():.1f} ms, max {1000*T_solve_mpc.max():.1f} ms, "
-          f"MPC period {1000*params.dt_mpc:.0f} ms")
+    print(f"min payload clearance, LQR {d_lqr.min():.3f} m")
 
-    # save the runs for plot.py and viz.py
+    # save the run for plot.py and viz.py
     save_run("route_lqr", t_lqr, X_lqr, C=C_lqr, Ref=Ref_lqr)
-    save_run("route_mpc", t_mpc, X_mpc, C=C_mpc, Ref=Ref_mpc, T_solve=T_solve_mpc)
 
 
 if __name__ == "__main__":
