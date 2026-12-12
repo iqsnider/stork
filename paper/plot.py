@@ -193,6 +193,142 @@ def clearance(df):
     return np.linalg.norm(df[STATE_COLUMNS[6:9]].to_numpy() - df[CLOSEST_COLUMNS].to_numpy(), axis=1)
 
 
+def plot_results(runs):
+    """
+    The paper results figure FIG_DIR/results.pdf, one row per speed with the velocity step response (payload position
+    over velocity), the route payload path and the payload distance to terrain, LQR against MPC.
+    runs maps each speed to its runs by name, velocity_step_lqr, velocity_step_mpc, route_lqr and route_vel_mpc.
+    The axes are held near the reference so a diverging LQR leaves the plotted range
+    """
+    route = Route(load_waypoints(ROUTE_FILE)[:params.N_WAYPOINTS])
+    plan_min = route.plan[:, 0:2].min(axis=0) - 5  # [m] route path axes, 5 m around the route
+    plan_max = route.plan[:, 0:2].max(axis=0) + 5
+    FIG_DIR.mkdir(exist_ok=True)
+
+    for speed, r in runs.items():
+        print(f"{speed} m/s: min payload clearance, LQR {clearance(r['route_lqr']).min():.3f} m, "
+              f"MPC {clearance(r['route_vel_mpc']).min():.3f} m, "
+              f"MPC solve time mean {1000*r['route_vel_mpc']['solve_time'].mean():.1f} ms, "
+              f"max {1000*r['route_vel_mpc']['solve_time'].max():.1f} ms")
+
+    with plt.rc_context(PAPER_RC):
+        fig = plt.figure(figsize=(7.16, 4.8))  # IEEE text width
+        grid = fig.add_gridspec(len(runs), 3, wspace=0.35, hspace=0.45)
+        for row, (speed, r) in enumerate(runs.items()):
+            step_lqr, step_mpc = r["velocity_step_lqr"], r["velocity_step_mpc"]
+            route_lqr, route_mpc = r["route_lqr"], r["route_vel_mpc"]
+
+            # velocity step, payload position over velocity, only the LQR has a position reference
+            step = grid[row, 0].subgridspec(2, 1, hspace=0.15)
+            ax_p = fig.add_subplot(step[0])
+            ax_v = fig.add_subplot(step[1], sharex=ax_p)
+            ax_p.plot(step_lqr["t"], step_lqr["payload_x"], color="red", label="LQR")
+            ax_p.plot(step_mpc["t"], step_mpc["payload_x"], color="blue", label="MPC")
+            ax_p.plot(step_lqr["t"], step_lqr["ref_x"], color="red", linestyle="--", linewidth=1,
+                      label="LQR position ref.")
+            ax_p.set_ylim(-0.1*step_lqr["ref_x"].max(), 1.2*step_lqr["ref_x"].max())
+            ax_p.set_ylabel(r"$p_{L,1}$ [m]")
+            ax_p.tick_params(labelbottom=False)
+            ax_p.set_title(f"Velocity step, {speed} m/s")
+            ax_v.plot(step_lqr["t"], step_lqr["payload_vx"], color="red")
+            ax_v.plot(step_mpc["t"], step_mpc["payload_vx"], color="blue")
+            ax_v.plot(step_lqr["t"], step_lqr["ref_vx"], color="black", linestyle="--", linewidth=1,
+                      label="velocity ref.")
+            ax_v.set_ylim(-0.5*speed, 2*speed)
+            ax_v.set_ylabel(r"$v_{L,1}$ [m/s]")
+            ax_v.set_xlabel(r"$t$ [s]")
+
+            # route payload path, top view
+            ax = fig.add_subplot(grid[row, 1])
+            ax.plot(route.plan[:, 0], route.plan[:, 1], color="black", linestyle="--", linewidth=1, marker="o",
+                    markersize=3, label="route")
+            ax.plot(route_lqr["payload_x"], route_lqr["payload_y"], color="red")
+            ax.plot(route_mpc["payload_x"], route_mpc["payload_y"], color="blue")
+            ax.set_xlim(plan_min[0], plan_max[0])
+            ax.set_ylim(plan_min[1], plan_max[1])
+            ax.set_aspect("equal")
+            ax.set_xlabel(r"$p_{L,1}$ [m]")
+            ax.set_ylabel(r"$p_{L,2}$ [m]")
+            ax.set_title(f"Route payload path, {speed} m/s")
+
+            # payload distance to terrain over the route
+            ax = fig.add_subplot(grid[row, 2])
+            ax.plot(route_lqr["t"], clearance(route_lqr), color="red")
+            ax.plot(route_mpc["t"], clearance(route_mpc), color="blue")
+            ax.axhline(params.h_ref, color="black", linestyle=":", linewidth=1, label=r"$h_\mathrm{ref}$")
+            ax.set_ylim(0, 2*params.h_ref)
+            ax.set_xlabel(r"$t$ [s]")
+            ax.set_ylabel(r"$d_t$ [m]")
+            ax.set_title(f"Distance to terrain, {speed} m/s")
+
+        # one legend for the whole figure, from the last row
+        handles, labels = [], []
+        for a in fig.axes[-4:]:
+            h, l = a.get_legend_handles_labels()
+            handles += h
+            labels += l
+        fig.legend(handles, labels, loc="upper center", ncol=len(labels), bbox_to_anchor=(0.5, 1.02), frameon=False)
+        fig.savefig(FIG_DIR / "results.pdf", bbox_inches="tight")
+    print(f"saved {FIG_DIR / 'results.pdf'}")
+
+
+def plot_wall_results(runs):
+    """
+    The paper wall figure FIG_DIR/wall.pdf, one column per speed with the top view of the wall and the payload paths
+    over the payload distance to terrain, LQR against MPC. runs maps each speed to its runs by name, wall_lqr and
+    wall_mpc (wall_sim.py). The top view is held around the wall so a diverging LQR leaves the plotted range
+    """
+    # wall ends in the top view, along the wall from where it crosses the path
+    d_wall = np.array([np.cos(params.WALL_ANGLE), np.sin(params.WALL_ANGLE)])
+    p_cross = np.array([params.WALL_X_CROSS, 0])
+    wall = np.array([p_cross - params.WALL_LEN_BEFORE*d_wall, p_cross + params.WALL_LEN_AFTER*d_wall])
+    FIG_DIR.mkdir(exist_ok=True)
+
+    for speed, r in runs.items():
+        print(f"{speed} m/s wall: min payload clearance, LQR {clearance(r['wall_lqr']).min():.3f} m, "
+              f"MPC {clearance(r['wall_mpc']).min():.3f} m, MPC run {r['wall_mpc']['t'].iloc[-1]:.1f} s, "
+              f"MPC solve time mean {1000*r['wall_mpc']['solve_time'].mean():.1f} ms, "
+              f"max {1000*r['wall_mpc']['solve_time'].max():.1f} ms")
+
+    with plt.rc_context(PAPER_RC):
+        fig, axs = plt.subplots(2, len(runs), figsize=(3.5, 3.4), height_ratios=[1, 1], squeeze=False)
+        for col, (speed, r) in enumerate(runs.items()):
+            lqr, mpc = r["wall_lqr"], r["wall_mpc"]
+
+            # top view of the wall, the target and the payload paths
+            ax = axs[0, col]
+            ax.plot(wall[:, 0], wall[:, 1], color="black", linewidth=3, label="wall")
+            ax.plot(*params.WALL_TARGET, color="black", marker="*", markersize=7, linestyle="none", label="target")
+            ax.plot(lqr["payload_x"], lqr["payload_y"], color="red", label="LQR")
+            ax.plot(mpc["payload_x"], mpc["payload_y"], color="blue", label="MPC")
+            ax.set_xlim(-2, 45)
+            ax.set_ylim(-12, 12)
+            ax.set_aspect("equal")
+            ax.set_xlabel(r"$p_{L,1}$ [m]")
+            ax.set_title(f"{speed} m/s")
+
+            # payload distance to terrain over the flight
+            ax = axs[1, col]
+            ax.plot(lqr["t"], clearance(lqr), color="red")
+            ax.plot(mpc["t"], clearance(mpc), color="blue")
+            ax.axhline(params.h_ref, color="black", linestyle=":", linewidth=1, label=r"$h_\mathrm{ref}$")
+            ax.axhline(params.SPHERE_RADIUS, color="black", linestyle="--", linewidth=1, label=r"$r_s$")
+            ax.set_ylim(0, 2*params.h_ref)
+            ax.set_xlabel(r"$t$ [s]")
+        axs[0, 0].set_ylabel(r"$p_{L,2}$ [m]")
+        axs[1, 0].set_ylabel(r"$d_t$ [m]")
+
+        handles, labels = [], []
+        for a in (axs[0, -1], axs[1, -1]):
+            h, l = a.get_legend_handles_labels()
+            handles += h
+            labels += l
+        fig.tight_layout(rect=(0, 0, 1, 0.88))  # room at the top for the legend
+        fig.legend(handles, labels, loc="upper center", ncol=3, bbox_to_anchor=(0.5, 1.0), frameon=False)
+        fig.savefig(FIG_DIR / "wall.pdf", bbox_inches="tight")
+    print(f"saved {FIG_DIR / 'wall.pdf'}")
+
+
 def plot_paper():
     """
     Paper figures from trunk's paper.ipynb, the velocity step response of the LQR and the MPC (velocity_step.py), and

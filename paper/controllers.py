@@ -126,33 +126,32 @@ def outerloop_baseline_controller_w_height_tracking(x, p_L_ref, v_L_ref, z_ref):
 
 
 # MPC that uses velocity tracking and position tracking with height reference
-def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_prev, S, W, z_ref):
-    """
-    solve_cftoc with the payload height reference z_ref over the horizon, no terminal cost other than the stage cost Q
-    on the last state.
-    Every point s_i in S (M by 3) stays out of the SPHERE_RADIUS sphere around the payload, |p_L - s_i| >= SPHERE_RADIUS.
-    That is not convex, so each is replaced by the tangent plane of the sphere around s_i that faces the payload at x0,
-    n_i'(p_L - s_i) >= SPHERE_RADIUS with n_i the unit normal from s_i to the payload, which is linear and implies the
-    sphere constraint. The planes together bound a convex region around the payload.
-    Each plane has its own slack with a quadratic penalty weighted by W_i in [0, 1] (TrackedPoints), so the planes fade
-    in and out between MPC steps, and the payload stops where the pull of the reference balances the cost of going
-    inside the sphere
-    """
-    # height reference over the horizon
-    X_ref = X_ref.copy()
-    X_ref[6] = z_ref
-    X_ref[9] = 0
+# The CFTOC is a QP: quadratic cost and linear constraints, the tangent plane normals being fixed at x0. It is built once
+# per horizon N and number of plane slots M with everything that changes between steps as a parameter, and each step
+# only sets the parameters and calls the QP solver
+QP_SOLVER = "osqp"
+QP_OPTIONS = {"osqp": {"eps_abs": 1e-5, "eps_rel": 1e-5, "polish": True, "max_iter": 10000, "verbose": False}}
+_cftoc = {}  # (N, M) -> CasADi function of the built QP
 
-    # tangent planes G p_L >= h, row i is n_i' and h_i = n_i' s_i + SPHERE_RADIUS, n_i the unit normal from s_i to the payload
-    G = (x0[4:7] - S)/np.linalg.norm(x0[4:7] - S, axis=1, keepdims=True)
-    h = np.sum(G*S, axis=1) + params.SPHERE_RADIUS
 
-    # initialize the optimization problem
-    opti = ca.Opti()
+def _build_cftoc(N, M):
+    """
+    Builds the CFTOC QP with N steps and M plane slots, returns a function
+    (Q, R, x0, X_ref, u_prev, G, h, W) -> (x, u, cost)
+    """
+    opti = ca.Opti("conic")
     x = opti.variable(nx, N+1)
     u = opti.variable(nu, N)
-    eps = opti.variable(len(S), N)  # slack on each plane at each step
-    opti.set_initial(x, np.tile(x0[:, None], (1, N+1)))  # warm start the states at x0 instead of zero
+    eps = opti.variable(M, N)  # slack on each plane at each step
+
+    Q = opti.parameter(nx, nx)
+    R = opti.parameter(nu, nu)
+    x0 = opti.parameter(nx)
+    X_ref = opti.parameter(nx, N+1)
+    u_prev = opti.parameter(nu)
+    G = opti.parameter(M, 3)  # plane normals n_i', one row each
+    h = opti.parameter(M)  # plane offsets n_i' s_i + SPHERE_RADIUS
+    W = opti.parameter(M)  # plane weights from TrackedPoints
 
     # cost
     # terminal cost, the same as the stage cost
@@ -162,8 +161,7 @@ def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_pr
         cost += (x[:, k] - X_ref[:, k]).T @ Q @ (x[:, k] - X_ref[:, k]) + u[:, k].T @ R @ u[:, k]
     # slack penalty, quadratic so going deeper into the sphere costs more and balances the reference, each plane
     # weighted by how far it has faded in
-    if len(S) > 0:
-        cost += params.slack_weight*ca.sum1(ca.DM(W)*ca.sum2(eps**2))
+    cost += params.slack_weight*ca.sum1(W*ca.sum2(eps**2))
     opti.minimize(cost)
 
     # constraints
@@ -182,19 +180,54 @@ def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_pr
         opti.subject_to(opti.bounded(-params.ACCEL_RATE_MAX*params.dt_mpc, u[0:2, k] - u_last,
                                      params.ACCEL_RATE_MAX*params.dt_mpc))
         # sphere constraint, the payload stays on the payload side of every tangent plane
-        if len(S) > 0:
-            opti.subject_to(ca.mtimes(ca.DM(G), x[4:7, k+1]) >= ca.DM(h) - eps[:, k])
+        opti.subject_to(G @ x[4:7, k+1] >= h - eps[:, k])
+    opti.subject_to(ca.vec(eps) >= 0)
+
+    opti.solver(QP_SOLVER, {"error_on_fail": True, **QP_OPTIONS})
+    return opti.to_function("cftoc", [Q, R, x0, X_ref, u_prev, G, h, W], [x, u, cost])
+
+
+def solve_cftoc_w_height_tracking_and_sphere_constraint(N, Q, R, x0, X_ref, u_prev, S, W, z_ref):
+    """
+    solve_cftoc with the payload height reference z_ref over the horizon, no terminal cost other than the stage cost Q
+    on the last state.
+    Every point s_i in S (M by 3) stays out of the SPHERE_RADIUS sphere around the payload, |p_L - s_i| >= SPHERE_RADIUS.
+    That is not convex, so each is replaced by the tangent plane of the sphere around s_i that faces the payload at x0,
+    n_i'(p_L - s_i) >= SPHERE_RADIUS with n_i the unit normal from s_i to the payload, which is linear and implies the
+    sphere constraint. The planes together bound a convex region around the payload.
+    Each plane has its own slack with a quadratic penalty weighted by W_i in [0, 1] (TrackedPoints), so the planes fade
+    in and out between MPC steps, and the payload stops where the pull of the reference balances the cost of going
+    inside the sphere
+    The planes fill M slots, a multiple of N_SPHERE_POINTS, and a new QP is built only when more points than slots come
+    in. An unused slot is the plane 0 >= -1 with weight 1, always satisfied with zero slack
+    """
+    # height reference over the horizon
+    X_ref = X_ref.copy()
+    X_ref[6] = z_ref
+    X_ref[9] = 0
+
+    # plane slots
+    M = params.N_SPHERE_POINTS*max(1, int(np.ceil(len(S)/params.N_SPHERE_POINTS)))
+    if (N, M) not in _cftoc:
+        _cftoc[(N, M)] = _build_cftoc(N, M)
+
+    # tangent planes G p_L >= h, row i is n_i' and h_i = n_i' s_i + SPHERE_RADIUS, n_i the unit normal from s_i to the
+    # payload, unused slots are 0 >= -1
+    G = np.zeros((M, 3))
+    h = -np.ones(M)
+    W_slots = np.ones(M)
     if len(S) > 0:
-        opti.subject_to(ca.vec(eps) >= 0)
+        G[:len(S)] = (x0[4:7] - S)/np.linalg.norm(x0[4:7] - S, axis=1, keepdims=True)
+        h[:len(S)] = np.sum(G[:len(S)]*S, axis=1) + params.SPHERE_RADIUS
+        W_slots[:len(S)] = W
 
     # solve
-    opti.solver("ipopt", {"print_time": False, "ipopt.print_level": 0})
     try:
-        sol = opti.solve()
+        xOpt, uOpt, JOpt = _cftoc[(N, M)](Q, R, x0, X_ref, u_prev, G, h, W_slots)
         feas = True
-        xOpt = sol.value(x)
-        uOpt = sol.value(u)
-        JOpt = sol.value(cost)
+        xOpt = np.array(xOpt)
+        uOpt = np.array(uOpt)
+        JOpt = float(JOpt)
     except RuntimeError:
         feas = False
         xOpt = None

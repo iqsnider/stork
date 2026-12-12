@@ -55,7 +55,7 @@ N = 40
 
 # velocity step
 T_START = 3  # [s] velocity step on
-SPEED = 2  # [m/s] payload speed along x
+SPEED = 1  # [m/s] payload speed along x
 T_STOP = T_START + 20  # [s] velocity step off
 T_SETTLE = 10  # [s] simulated time after the stop
 

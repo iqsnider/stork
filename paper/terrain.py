@@ -102,7 +102,7 @@ class TrackedPoints:
                 self.points[key][1] = min(1, self.points[key][1] + self.dw)
             else:
                 self.points[key][1] -= self.dw
-                if self.points[key][1] <= 0:
+                if self.points[key][1] <= 1e-6:  # tolerance: repeated subtraction of dw leaves ~1e-17, not 0
                     del self.points[key]
         S_tracked = np.array([s for s, w in self.points.values()]).reshape(-1, 3)
         W = np.array([w for s, w in self.points.values()])
