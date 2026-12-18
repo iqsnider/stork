@@ -1,0 +1,252 @@
+\documentclass[letterpaper, 10pt, conference]{ieeeconf}  % Comment this line out if you need a4paper
+%\documentclass[a4paper, 10pt, conference]{ieeeconf}      % Use this line for a4 paper
+
+                                                          % you want to use the \thanks command
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{booktabs}
+\usepackage{bm}
+\usepackage{flushend}
+\graphicspath{{figures/}{./}}
+\title{\LARGE
+Slew-Rate-Constrained Model Predictive Control of a Drone with a Tether-Suspended LiDAR Survey Payload
+}
+
+
+\author{Ian Snider, Andrew Tai, Adnan El Maadaoui %
+}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+\begin{abstract}
+    A heavy-lift multirotor can carry a radiation detector on a long tether, keeping the detector close to the terrain for a survey while the drone stays well above it. The detector then has to stay clear of the terrain on every side, and the slow tilt rate of a heavy vehicle bounds how quickly the commanded acceleration can change, so a controller that ignores it excites the payload swing. We present a model predictive controller (MPC) that plans with a linearized slung-payload model under acceleration limits and a slew-rate constraint from the tilt-rate limit, and sends acceleration setpoints to an ArduPilot-style inner loop. A LiDAR on the payload gives a height reference from the closest terrain point and a sphere constraint on the sensed points, convexified with tangent planes and softened with slack. In simulation with a nonlinear spring-damper tether, the MPC is compared with an LQR baseline over an excavation site and toward a target behind a wall. At 2 m/s the LQR becomes unstable and the payload passes within 0.013 m of the terrain, while the MPC completes the route with a minimum clearance of 0.94 m and holds the payload at least 0.51 m from the wall that the LQR flies it through. Posed as a quadratic program built once and solved with OSQP, the MPC averages 10--25 ms per solve on a laptop CPU, within its 100 ms period.
+\end{abstract}
+
+\section{Introduction}
+A radiation survey benefits from flying the detector close to the ground, where the measured signal is strongest. Flying the drone itself close to the ground is less attractive. Obstacles on the terrain limit where a low-flying drone can go, and rotor downwash lifts loose surface particles \cite{lifting_lemmon_2022}, which at a contaminated site spreads the contamination being surveyed. Suspending the detector on a long tether below a heavy-lift drone keeps the detector near the terrain while the drone stays well above the ground \cite{snider2026visionbasedcontroltethersuspendedaerial}. The detector is then the part of the vehicle closest to the terrain, and it has to avoid terrain beside it, such as walls and slopes, as well as below it. A LiDAR on the payload measures the terrain around it, such as the excavation site in Fig.~\ref{fig:point_cloud}, but only within its sensing range, so the trajectory cannot be planned over the full terrain before flight.\par
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=1\linewidth]{lidar_point_cloud_top_view.png}
+    \caption{Top view of the LiDAR point cloud at an excavation site. Blue lines and waypoints denote the survey flight plan.}
+    \label{fig:point_cloud}
+\end{figure}
+
+Control of a multirotor with a cable-suspended payload is reviewed in \cite{survey_villa_2020, review_estvez_2024}. Much of this work targets small, agile quadrotors whose attitude responds quickly to commands \cite{foehn_fast_2017, aggressive_tang_2018}, while a heavy-lift quadrotor with a suspended payload has been controlled under wind with sliding mode control \cite{modeling_gomiero_2024}. A heavy-lift vehicle flown with safety margins tilts slowly, and the autopilot tilt-rate limit bounds how fast the horizontal acceleration can change. A controller unaware of the limit commands accelerations the vehicle cannot follow and excites the payload swing, increasingly so at higher survey speed.\par
+
+We present a slew-rate-constrained model predictive controller (MPC) for a drone with a tether-suspended survey payload that sends acceleration setpoints to an ArduPilot-style inner loop. The closest LiDAR point gives a height reference above the terrain, and a sphere constraint, convexified with tangent planes and softened with slack, keeps the sensed points outside a sphere around the payload while the MPC tracks a velocity toward the route waypoints. In simulation, the MPC is compared with an LQR baseline over the excavation site and toward a target behind a wall at 1 and 2 m/s.
+
+\section{System Dynamics}
+The drone and payload are modeled as two point masses joined by a spring-damper tether \cite{foss2026reducingpowerrequiredmultiuav}. The states of the drone and payload are
+\begin{align}
+x = \begin{bmatrix}
+    p_D^\top & v_D^\top & p_L^\top & v_L^\top
+\end{bmatrix}^\top
+\end{align}
+where $p_D, v_D \in \mathbb{R}^3$ are the drone position and velocity and $p_L, v_L \in \mathbb{R}^3$ are the payload position and velocity, all in the inertial frame $E$ with the third axis pointing up. The tether vector from the payload to the drone and its direction are
+\begin{align}
+    r = p_D - p_L, \qquad \hat{r} = \frac{r}{\|r\|_2}
+\end{align}
+and the drone and payload translational dynamics are
+\begin{align}
+    m_D \ddot{p}_D &= C_\Sigma R(\Theta)e_3^B + m_D g^E - F \hat{r} \\
+    m_L \ddot{p}_L &= m_L g^E + F \hat{r}
+\end{align}
+where $m_D$ and $m_L$ are the drone and payload masses, $C_\Sigma$ is the total thrust, $\Theta$ are the drone Euler angles, $R(\Theta)$ is the rotation from the body frame $B$ to the inertial frame $E$, $e_3^B = [0, 0, 1]^\top$ is the thrust axis in the body frame, and $g^E = [0, 0, -g]^\top$ is gravity with $g = 9.81$ m/s$^2$. The tether tension $F$ acts along $\hat{r}$ and is modeled as a spring-damper,
+\begin{align}
+   F = k_T \left(\|r\|_2 - L\right) + c_T \left(\frac{d}{dt}\|r\|_2\right)
+\end{align}
+with tether stiffness $k_T$, damping $c_T$ and unstretched length $L$. With the state extended by the Euler angles $\Theta$ and the body angular velocity $\Omega$ \cite{geometric_lee_2010}, the simulated plant with the thrust and torque inputs is
+\begin{align}
+    \dot{x} = \begin{bmatrix}
+        \dot{p}_D \\ \dot{v}_D \\ \dot{p}_L \\ \dot{v}_L \\ \dot{\Theta} \\ \dot{\Omega}
+    \end{bmatrix} = \begin{bmatrix}
+        v_D \\ \frac{C_\Sigma}{m_D}R(\Theta)e_3^B + g^E - \frac{F}{m_D}\hat{r} \\
+        v_L \\
+        g^E + \frac{F}{m_L}\hat{r} \\
+        R(\Theta) \Omega \\
+        J^{-1} \left(\tau - \Omega \times J \Omega\right)
+    \end{bmatrix}
+\end{align}
+where $J$ is the drone inertia and $\tau$ are the body torques.\par
+
+With the drone acceleration $u \in \mathbb{R}^3$ commanded by the outer loop and tracked by the inner loop, the drone dynamics reduce to $\dot{p}_D = v_D$, $\dot{v}_D = u$, and the payload dynamics are unchanged. For the outer-loop controllers, the system is linearized near hover with these acceleration inputs. Near hover the taut tether makes the payload a pendulum of length $L$ in the horizontal plane and ties the drone and payload vertical motion together. The drone vertical position and velocity are therefore dropped, which leaves the 10 states
+\begin{align}
+    x = \begin{bmatrix}
+        p_{D,1} & p_{D,2} & v_{D,1} & v_{D,2} & p_L^\top & v_L^\top
+    \end{bmatrix}^\top
+\end{align}
+where the subscripts $1, 2, 3$ denote the inertial axes, with the linear dynamics
+\begin{align}
+    \dot{x} = \begin{bmatrix}
+        \dot{p}_{D,1} \\ \dot{p}_{D,2} \\ \dot{v}_{D,1} \\ \dot{v}_{D,2} \\ \dot{p}_L \\ \dot{v}_{L,1} \\ \dot{v}_{L,2} \\ \dot{v}_{L,3}
+    \end{bmatrix} = \begin{bmatrix}
+        v_{D,1} \\ v_{D,2} \\ u_1 \\ u_2 \\ v_L \\ \frac{-g}{L}(p_{L,1} - p_{D,1})\\ \frac{-g}{L}(p_{L,2} - p_{D,2}) \\ u_3
+    \end{bmatrix} = A x + B u
+\end{align}
+with $A \in \mathbb{R}^{10 \times 10}$ and $B \in \mathbb{R}^{10 \times 3}$. The linear model is discretized with the input held over each MPC period $\Delta t$ (zero-order hold),
+\begin{align}
+    x_{k+1} = A_d x_k + B_d u_k
+\end{align}
+with $A_d = e^{A \Delta t}$ and $B_d = \int_0^{\Delta t} e^{A \tau} d\tau \, B$.
+
+\section{Control Architecture}
+The outer-loop controller computes the desired drone acceleration $u$, which an inner-loop ArduPilot style controller converts to a thrust and an attitude setpoint,
+\begin{align}
+    C_\Sigma &= (m_D + m_L)\|u - g^E\|_2 \\
+    \theta_s &= \frac{(m_D + m_L) u_1}{C_\Sigma}, \qquad \phi_s = -\frac{(m_D + m_L) u_2}{C_\Sigma}
+\end{align}
+The tilt setpoint is capped at $\theta_\text{max}$ and the tilt rate at $\dot{\theta}_\text{max}$, and the attitude is assumed to reach the setpoint instantly. Near hover the horizontal acceleration is about $g$ times the tilt, so the tilt rate cap limits how fast the horizontal acceleration can change, $|\dot{u}_i| \leq g\dot{\theta}_\text{max}$ for $i \in \{1, 2\}$. The acceleration command is saturated before the inner loop, and the plant is simulated with RK4 at a higher rate than the outer loop.
+
+% MPC math, full width, floats to the top of the next page
+\begin{figure*}[!t]
+\normalsize
+\begin{equation}
+\begin{aligned}
+J_t^*(x(t), \mathcal{S}_t) = \min_{U_t, \mathcal{E}_t} \quad & q_N(x_{t+N|t}) + \sum_{k=0}^{N-1} q_k(x_{t+k|t}, u_{t+k|t}) + \rho_s \sum_{s_i \in \mathcal{S}_t} \beta_i \sum_{k=0}^{N-1} \epsilon_{i,k}^2 \\
+\text{s.t.} \quad & x_{t+k+1|t} = A_d x_{t+k|t} + B_d u_{t+k|t} && \forall k \in \mathcal{K} \\
+& |u_{i,t+k|t}| \leq u_{\text{max},h}, \quad |u_{3,t+k|t}| \leq u_{\text{max},z} && \forall k \in \mathcal{K}, \ i \in \{1, 2\} \\
+& |u_{i,t+k|t} - u_{i,t+k-1|t}| \leq g\dot{\theta}_\text{max}\Delta t && \forall k \in \mathcal{K}, \ i \in \{1, 2\} \\
+& n_i^\top \left(p_{L,t+k+1|t} - s_i\right) \geq r_s - \epsilon_{i,k}, \quad \epsilon_{i,k} \geq 0 && \forall k \in \mathcal{K}, \ s_i \in \mathcal{S}_t \\
+& x_{t|t} = x(t), \quad u_{t-1|t} = u(t-1)
+\end{aligned}
+\label{eq:cftoc}
+\end{equation}
+\begin{equation}
+q_k(x, u) = (x - x^\text{ref}_t)^\top Q_v (x - x^\text{ref}_t) + u^\top R u, \qquad q_N(x) = (x - x^\text{ref}_t)^\top Q_v (x - x^\text{ref}_t)
+\label{eq:cost}
+\end{equation}
+\begin{equation}
+x^\text{ref}_t = \begin{bmatrix}
+    p_{L,1:2}(t)^\top & v^{\text{ref}\,\top}_t & p_{L,1:2}(t)^\top & z^\text{ref}_t & v^{\text{ref}\,\top}_t & 0
+\end{bmatrix}^\top, \qquad
+n_i = \frac{p_L(t) - s_i}{\|p_L(t) - s_i\|_2}
+\label{eq:xref}
+\end{equation}
+\hrulefill
+\vspace*{4pt}
+\end{figure*}
+
+\section{Baseline Controller}
+The baseline outer-loop controller is an infinite horizon LQR \cite{bryson1975applied} on the continuous linear model with no integral action,
+\begin{align}
+    u(t) = -K\left(x(t) - x^\text{ref}_t\right), \qquad K = R^{-1}B^\top P_c
+\end{align}
+where $P_c$ solves the continuous algebraic Riccati equation $A^\top P_c + P_c A - P_c B R^{-1} B^\top P_c + Q = 0$. Without a prediction horizon, the LQR is given a position reference formulated separately from the velocity reference of the MPC: $x^\text{ref}_t$ in (\ref{eq:xref}) with a horizontal reference position $p^\text{ref}(t)$ in place of $p_{L,1:2}(t)$, and the same height reference. On the route, $p^\text{ref}(t)$ moves along each leg at the survey speed $v_\text{ref}$, stops at the waypoint at its end until the payload has been within $r_\text{arrive}$ of it for $T_\text{corner}$, and then starts the next leg. In the velocity step, $p^\text{ref}(t)$ is the integral of the step. The drone reference is directly above the payload reference, so the drone states in $Q$ penalize the swing. The LQR has no knowledge of the input, slew or sphere constraints, but the same saturation and tilt caps act on it, and it runs faster than the MPC since it only evaluates a gain.
+
+\section{MPC}
+At each time step $t$, the MPC measures the state $x(t)$ and the LiDAR points within the sensing radius $r_\text{sense}$, solves the Constrained Finite Time Optimal Control (CFTOC) problem (\ref{eq:cftoc}) over a prediction horizon $N$, with $\mathcal{K} = \{0, \dots, N-1\}$, and sends the first optimal input $u(t) = u_{t|t}^*$ to the inner loop. Since the terrain beyond the sensing range is unknown before flight, the CFTOC is re-solved over the shifted horizon at every step instead of once over the whole task.
+
+\subsection{Velocity Reference}
+\label{sec:vref}
+The route is a sequence of waypoints $w_1, \dots, w_{n_w}$ closed back to $w_1$, of which only the horizontal positions are used. The MPC tracks a horizontal velocity toward the current waypoint $w_j$,
+\begin{align}
+    v^\text{ref}_t = \text{sat}_{v_\text{ref}}\!\left(k_w \left(w_j - p_{L,1:2}(t)\right)\right)
+\end{align}
+where $\text{sat}_{v_\text{ref}}$ scales the vector down to the survey speed $v_\text{ref}$ when it is longer, so the payload flies at $v_\text{ref}$ and slows down near the waypoint. The next waypoint becomes the target once the payload has been within $r_\text{arrive}$ of $w_j$ horizontally for $T_\text{corner}$.\par
+
+The state reference $x^\text{ref}_t$ (\ref{eq:xref}) is held over the horizon and recomputed every step. Its horizontal positions are the payload position and carry no weight in $Q_v$, so when a sphere constraint holds the payload back the reference does not run ahead of it. The drone and payload velocities both track $v^\text{ref}_t$, so a swing, in which they differ, is penalized.
+
+\subsection{Closest LiDAR Point and Height Reference}
+Let $\mathcal{C}_t$ be the LiDAR points within the sensing radius at time $t$. The point closest to the payload, its distance and the unit normal from the point to the payload are
+\begin{align}
+    c_t &= \arg \min_{c \in \mathcal{C}_t} \|c - p_L(t)\|_2 \\
+    d_t &= \|p_L(t) - c_t\|_2, \qquad n_t = \frac{p_L(t) - c_t}{d_t}
+\end{align}
+Moving the payload along $n_t$ by $h_\text{ref} - d_t$ puts it $h_\text{ref}$ from $c_t$. Dividing by $n_{t,3}$ makes the move vertical, and when $c_t$ is to the side of the payload the height is held,
+\begin{align}
+    z^\text{ref}_t = \begin{cases}
+        p_{L,3}(t) + \dfrac{h_\text{ref} - d_t}{n_{t,3}} & n_{t,3} > 0.3 \\
+        p_{L,3}(t) & \text{otherwise}
+    \end{cases}
+\end{align}
+The height reference is held over the horizon. In simulation, $c_t$ is found with a KD-tree over the full cloud.
+
+\subsection{Sphere Constraint}
+The height reference does not avoid terrain to the side of the payload, such as a wall. The sphere constraint keeps every selected LiDAR point $s_i$ outside a sphere of radius $r_s$ around the payload,
+\begin{align}
+    \|p_{L,t+k|t} - s_i\|_2 \geq r_s
+    \label{eq:sphere}
+\end{align}
+which is not convex. It is replaced by the tangent plane of the sphere around $s_i$ that faces the measured payload position,
+\begin{align}
+    n_i^\top \left(p_{L,t+k|t} - s_i\right) \geq r_s
+    \label{eq:plane}
+\end{align}
+with $n_i$ the unit normal from $s_i$ to the payload in (\ref{eq:xref}). Since $\|n_i\|_2 = 1$, $\|p_{L,t+k|t} - s_i\|_2 \geq n_i^\top(p_{L,t+k|t} - s_i)$, so (\ref{eq:plane}) implies (\ref{eq:sphere}). With the normals fixed at time $t$, the planes are linear and bound a convex polytope around the payload.\par
+
+\textit{Point selection:} The cloud is downsampled to the centroids of a world-fixed voxel grid of edge $\ell_v$, and the points within $r_\text{sense}$ of $p_L(t)$ are sorted by distance. Going outward, each kept point $s_i$ removes every $s_j$ with $n_i^\top(s_j - s_i) \leq \delta$, whose plane is redundant up to $\delta$ since $\|p - s_j\|_2 \geq n_i^\top(p - s_i) - n_i^\top(s_j - s_i) \geq r_s - \delta$. The tolerance absorbs LiDAR noise on a surface. The $N_s$ closest remaining points form $\mathcal{S}_t$.\par
+
+\textit{Slack and fading:} A plane that appears or disappears between steps would make the command jump. Each point is tracked by its voxel with a weight $\beta_i \in [0, 1]$ that rises by $\Delta t / T_\text{fade}$ each step while it is selected and falls by the same amount once it is not, until it is dropped once $\beta_i \leq 10^{-6}$, as rounding leaves a faded weight near $10^{-17}$ rather than zero, which would leave its slack effectively free. Each plane is softened with a slack $\epsilon_{i,k} \geq 0$ penalized by $\rho_s \beta_i \epsilon_{i,k}^2$, so planes fade in and out and the CFTOC stays feasible inside a sphere. With the quadratic penalty, the payload stops where the pull of the reference balances the cost of entering the sphere, closer to $r_s$ for larger $\rho_s$.
+
+\subsection{CFTOC Problem}
+In (\ref{eq:cftoc}), $U_t = \{u_{t|t}, \dots, u_{t+N-1|t}\}$, $\mathcal{E}_t = \{\epsilon_{i,k}\}$ are the slacks and $u(t-1)$ is the previous input. The costs (\ref{eq:cost}) track the velocity and height reference with $Q_v$, the terminal cost being the state cost on the last predicted state, and the slew limit from the tilt rate acts on the horizontal command. The CFTOC is a convex quadratic program (QP), built once in CasADi with the state, references and planes as parameters and solved with OSQP \cite{osqp}. The planes fill a fixed number of slots, an unused one holding $0 \geq -1$.
+
+% results, full width, floats to the top of the next page
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=\textwidth]{results.pdf}
+    \caption{Velocity step response (left), payload trajectory along the route (center) and payload distance to the terrain along the route (right) at $v_\text{ref} = 1$ m/s (top) and $v_\text{ref} = 2$ m/s (bottom). The axes are held near the reference, so the diverging LQR leaves the plotted range at 2 m/s.}
+    \label{fig:results}
+\end{figure*}
+
+\section{Simulation Results}
+Both controllers fly the nonlinear plant with the parameters in Table~\ref{tab:params} in three scenarios: a velocity step along the first axis with no terrain, the 70.7 m route in Fig.~\ref{fig:point_cloud}, and flat ground with a 20 m tall wall at $30^\circ$ to the flight path, crossing it 30 m ahead, with the target 40 m ahead. In the velocity step, $v^\text{ref}_t$ is a step to $v_\text{ref}$, $z^\text{ref}_t$ the starting height and $\mathcal{S}_t$ empty. At the wall, both controllers track $v^\text{ref}_t$ toward the target, the LQR position reference being the payload position. The plant does not model contact, so a payload can pass through the wall. Solve times were measured on an AMD Ryzen 7 PRO 5850U laptop (8 cores) running Arch Linux, with CasADi 3.8.2 with its OSQP interface and Python 3.12.
+
+\begin{table}[!t]
+\caption{Simulation and controller parameters}
+\label{tab:params}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l l l l}
+\toprule
+\multicolumn{2}{l}{\textit{Plant}} & \multicolumn{2}{l}{\textit{Sphere constraint}} \\
+$m_D$, $m_L$ & 16.5 kg, 5.65 kg & $r_s$ & 0.5 m \\
+$L$ & 9.6 m & $r_\text{sense}$ & 5 m \\
+$k_T$, $c_T$ & $10^6$ N/m, 200 Ns/m & $\ell_v$ & 0.2 m \\
+$\theta_\text{max}$, $\dot{\theta}_\text{max}$ & 50$^\circ$, 30$^\circ$/s & $\delta$ & 0.05 m \\
+\multicolumn{2}{l}{\textit{Controllers}} & $N_s$ & 20 \\
+$Q$ (LQR) & $5\,\text{diag}(0.5 I_4, I_6)$ & $T_\text{fade}$ & 0.5 s \\
+$Q_v$ (MPC) & $5\,\text{diag}(0_2, 0.5 I_2, 0_2, I_4)$ & $\rho_s$ & $10^4$ \\
+$R$ & $I_3$ & \multicolumn{2}{l}{\textit{Reference}} \\
+$u_{\text{max},h}$, $u_{\text{max},z}$ & 3 m/s$^2$ & $v_\text{ref}$ & 1 or 2 m/s \\
+$g\dot{\theta}_\text{max}$ & 5.14 m/s$^3$ & $k_w$ & 0.5 1/s \\
+$\Delta t$ & 0.1 s & $h_\text{ref}$ & 2 m \\
+$N$ & 40 (4 s) & $n_w$ & 4 \\
+LQR rate & 50 Hz & $r_\text{arrive}$ & 0.5 m \\
+ & & $T_\text{corner}$ & 5 s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+    \centering
+    \includegraphics[width=1\linewidth]{wall.pdf}
+    \caption{Payload paths toward the target behind the wall (top) and payload distance to the terrain (bottom) at 1 m/s (left) and 2 m/s (right).}
+    \label{fig:wall}
+\end{figure}
+
+At 1 m/s both controllers track the velocity step (Fig.~\ref{fig:results}, top), the LQR payload velocity peaking at 1.81 m/s with a drone to payload offset of up to 1.49 m and the MPC at 1.18 m/s with up to 0.63 m. Both complete the route, the LQR payload within 1.22 m of it with a minimum clearance of 0.79 m and the MPC payload within 0.55 m with a minimum clearance of 0.93 m.\par
+
+At 2 m/s the LQR becomes unstable (Fig.~\ref{fig:results}, bottom). Its velocity step diverges, and on the route the payload swings up to 38.7 m off the path, passes within 0.013 m of the terrain and does not finish in the simulated time. The MPC tracks the step within 0.08 m/s after a peak of 2.38 m/s and completes the route in 98 s, within 0.96 m of it and with a minimum clearance of 0.94 m.\par
+
+At the wall (Fig.~\ref{fig:wall}), the LQR flies the payload through it at 1 m/s and diverges at 2 m/s. The MPC stops the payload with a minimum clearance of 0.56 m at 1 m/s and 0.51 m at 2 m/s, outside $r_s$, and slides it along the wall toward the target, holding it against the wall 5.9 m and 5.5 m from the target at the end of the run.\par
+
+The route solve time averages 9.8 ms at 1 m/s and 18.7 ms at 2 m/s, and the wall solve time 13.8 ms and 25.4 ms. The solve exceeds the 100 ms period in 2 of 1233 route steps at 1 m/s and 25 of 983 at 2 m/s, with maxima of 184 ms and 251 ms, and in 3 of 500 wall steps at 2 m/s. The simulation applies each input without this delay.
+
+\section{Conclusion}
+A slew-rate-constrained MPC was presented for a drone with a tether-suspended survey payload, with a height reference from the closest LiDAR point and a sphere constraint on the sensed points, convexified with tangent planes and softened with faded slack. In simulation the MPC completed the route at 1 and 2 m/s with a minimum clearance of at least 0.93 m, where the LQR baseline diverged at 2 m/s, and held the payload outside the sphere at a wall that the LQR flew it through. Future work includes a height reference that varies over the prediction horizon, and flight tests.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
